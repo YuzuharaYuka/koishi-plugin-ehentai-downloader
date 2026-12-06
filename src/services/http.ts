@@ -7,11 +7,9 @@
 import type { Context } from 'koishi'
 import * as fs from 'fs'
 import * as path from 'path'
-import { Readable, Transform } from 'stream'
-import { pipeline } from 'stream/promises'
 import type { Config } from '../config'
 import type { Site } from '../types'
-import { FORUM_HOST, MAX_IMAGE_BYTES, MEDIA_STALL_TIMEOUT_MS, PAGE_REQUEST_TIMEOUT_MS, SITES, USER_AGENT } from '../constants'
+import { FORUM_HOST, MAX_IMAGE_BYTES, PAGE_REQUEST_TIMEOUT_MS, SITES, USER_AGENT } from '../constants'
 import {
   ensureDir,
   extensionFromContentType,
@@ -62,6 +60,7 @@ export interface RequestOptions {
 export interface MediaDownloadOptions {
   signal?: AbortSignal
   referer?: string
+  timeoutMs?: number
   onProgress?: (received: number, total?: number) => void
 }
 
@@ -248,77 +247,65 @@ export class EhHttpClient {
     return { buffer, contentType }
   }
 
-  /** 流式下载图片到文件，带闲置超时与体积上限 */
+  /**
+   * 下载图片到文件。
+   *
+   * 这里刻意按 arraybuffer 整页读取，而不是走 `responseType: 'stream'`：
+   * `ctx.http` 的 stream 拿到的是 undici fetch 的 body。undici 6.x 在请求超时 /
+   * 主动取消后，HTTP/1 解析器可能停在 paused 状态；连接随后关闭时
+   * `Parser.finish()` 里的 `assert(!this.paused)` 会抛出未捕获的 AssertionError，
+   * 直接带走整个 Koishi worker（表现为「用 eh 下载会让进程重启」）。
+   * 漫画单页通常只有几百 KB，整页缓冲的内存开销可以接受，也省掉了流的取消/排空问题。
+   */
   async downloadMedia(url: string, destPath: string, options: MediaDownloadOptions = {}): Promise<{ size: number; contentType?: string }> {
     const { signal, referer, onProgress } = options
     if (signal?.aborted) throw new TaskCancelledError()
 
-    const controller = new AbortController()
-    const onOuterAbort = () => controller.abort(signal?.reason)
-    signal?.addEventListener('abort', onOuterAbort, { once: true })
-
-    let lastActivity = Date.now()
-    const stallTimer = setInterval(() => {
-      if (Date.now() - lastActivity > MEDIA_STALL_TIMEOUT_MS) {
-        controller.abort(new Error('图片下载长时间没有数据，已中断。'))
-      }
-    }, 5000)
-    stallTimer.unref?.()
-
+    const startedAt = Date.now()
+    let contentType: string | undefined
+    let buffer: Buffer
     try {
-      const response = await this.ctx.http<ReadableStream<Uint8Array>>(url, {
+      const response = await this.ctx.http<ArrayBuffer>(url, {
         headers: this.headersFor(url, referer, 'image/avif,image/webp,image/png,image/*,*/*;q=0.8'),
-        responseType: 'stream',
-        timeout: MEDIA_TOTAL_TIMEOUT_MS,
-        signal: controller.signal,
+        responseType: 'arraybuffer',
+        timeout: options.timeoutMs ?? MEDIA_TOTAL_TIMEOUT_MS,
+        signal,
         redirect: 'follow',
       })
-
-      const contentType = readHeader(response.headers, 'content-type')
-      if (contentType && /^text\/html/i.test(contentType)) {
-        await discardStream(response.data)
-        throw new SiteAuthError('图片被重定向到登录页，请检查 Cookie 是否有效。')
-      }
-      if (contentType && !/^image\//i.test(contentType)) {
-        await discardStream(response.data)
-        throw new MediaTypeError(`返回的不是图片 (Content-Type: ${contentType})`)
-      }
+      contentType = readHeader(response.headers, 'content-type')
       const contentLength = Number(readHeader(response.headers, 'content-length') ?? '') || undefined
       if (contentLength && contentLength > MAX_IMAGE_BYTES) {
-        await discardStream(response.data)
         throw new MediaTypeError('图片体积超过上限')
       }
-
-      await ensureDir(path.dirname(destPath))
-      let received = 0
-      const counter = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          received += chunk.length
-          lastActivity = Date.now()
-          if (received > MAX_IMAGE_BYTES) {
-            callback(new MediaTypeError('图片体积超过上限'))
-            return
-          }
-          onProgress?.(received, contentLength)
-          callback(null, chunk)
-        },
-      })
-
-      const source = Readable.fromWeb(response.data as Parameters<typeof Readable.fromWeb>[0])
-      await pipeline(source, counter, fs.createWriteStream(destPath))
-      if (!received) throw new MediaTypeError('下载到的图片为空')
-      return { size: received, contentType }
+      buffer = Buffer.from(response.data)
     } catch (error) {
-      await removePath(destPath)
       if (error instanceof MediaTypeError) throw error
       if (signal?.aborted || isAbortError(error)) throw this.cancelledOr(error, signal)
       const translated = this.translateError(error)
       logger.debug(`[下载] 媒体下载失败: ${getErrorMessage(translated)}`)
       throw translated
-    } finally {
-      clearInterval(stallTimer)
-      signal?.removeEventListener('abort', onOuterAbort)
     }
+
+    // 响应体已经整块读走，这里再判断 Content-Type 不会留下未消费的流
+    if (contentType && /^text\/html/i.test(contentType)) {
+      throw new SiteAuthError('图片被重定向到登录页，请检查 Cookie 是否有效。')
+    }
+    if (contentType && !/^image\//i.test(contentType)) {
+      throw new MediaTypeError(`返回的不是图片 (Content-Type: ${contentType})`)
+    }
+    if (!buffer.length) throw new MediaTypeError('下载到的图片为空')
+    if (buffer.length > MAX_IMAGE_BYTES) throw new MediaTypeError('图片体积超过上限')
+
+    try {
+      await ensureDir(path.dirname(destPath))
+      await fs.promises.writeFile(destPath, buffer)
+    } catch (error) {
+      await removePath(destPath)
+      throw this.translateError(error)
+    }
+    logger.debug(`[下载] ${new URL(url).pathname} ${buffer.length}B ${Date.now() - startedAt}ms`)
+    onProgress?.(buffer.length, buffer.length)
+    return { size: buffer.length, contentType }
   }
 
   /** 探测站点登录状态 */
@@ -356,15 +343,6 @@ export class EhHttpClient {
         await sleepAbortable(options.delayMs * attempt, options.signal)
       }
     }
-  }
-}
-
-/** 放弃未消费的响应流，避免底层连接在暂停状态下关闭 */
-async function discardStream(stream: ReadableStream<Uint8Array> | undefined): Promise<void> {
-  try {
-    await stream?.cancel()
-  } catch {
-    // 忽略取消失败
   }
 }
 
