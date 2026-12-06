@@ -102,6 +102,13 @@ export const Config: Schema<Config> = Schema.intersect([
     ])
       .description('搜索结果展示方式')
       .default(DEFAULT_MENU_STYLE),
+    defaultFormat: Schema.union([
+      Schema.const('pdf').description('PDF 文件'),
+      Schema.const('zip').description('ZIP 压缩包'),
+      Schema.const('img').description('逐张图片'),
+    ])
+      .description('默认输出格式，-p / -z / -i 可覆盖')
+      .default(DEFAULT_OUTPUT),
     enableLinkRecognition: Schema.boolean()
       .description('识别消息里的画廊链接并自动下载')
       .default(false),
@@ -225,13 +232,6 @@ export const Config: Schema<Config> = Schema.intersect([
   }).description('图片'),
 
   Schema.object({
-    defaultFormat: Schema.union([
-      Schema.const('pdf').description('PDF 文件'),
-      Schema.const('zip').description('ZIP 压缩包'),
-      Schema.const('img').description('逐张图片'),
-    ])
-      .description('默认输出格式，-p / -z / -i 可覆盖')
-      .default(DEFAULT_OUTPUT),
     imageSendMode: Schema.union([
       Schema.const('auto').description('自动'),
       Schema.const('forward').description('总是合并转发'),
