@@ -260,7 +260,7 @@ export interface RetryOptions {
   onRetry?: (error: unknown, attempt: number, waitMs: number) => void
 }
 
-/** 通用重试：失败后按固定间隔重试，取消时立即放弃 */
+/** 通用重试：失败后按指数退避（上限 15 秒）重试，取消时立即放弃 */
 export async function retryAsync<T>(run: (attempt: number) => Promise<T>, options: RetryOptions): Promise<T> {
   let attempt = 0
   while (true) {
@@ -271,7 +271,7 @@ export async function retryAsync<T>(run: (attempt: number) => Promise<T>, option
       if (options.fatal?.(error)) throw error
       if (attempt >= options.retries) throw error
       attempt++
-      const waitMs = options.delayMs * attempt
+      const waitMs = Math.min(options.delayMs * Math.pow(2, attempt - 1), 15_000)
       options.onRetry?.(error, attempt, waitMs)
       await sleepAbortable(waitMs, options.signal)
     }

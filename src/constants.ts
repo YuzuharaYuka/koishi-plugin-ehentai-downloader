@@ -60,7 +60,7 @@ export const DEFAULT_CONCURRENCY = 6
 export const DEFAULT_PAGE_INTERVAL_MS = 200
 export const DEFAULT_TIMEOUT_SECONDS = 60
 export const DEFAULT_RETRIES = 2
-export const DEFAULT_RETRY_DELAY_SECONDS = 3
+export const DEFAULT_RETRY_DELAY_SECONDS = 2
 export const DEFAULT_IMAGE_SEND_DELAY = 1
 /** PDF / ZIP 的发送方式：file 传本地路径，buffer 传文件内容 */
 export const DEFAULT_FILE_SEND_METHOD = 'file' as const
@@ -428,7 +428,7 @@ export const PAGE_REQUEST_TIMEOUT_MS = 30_000
 /** 图片下载的闲置超时 */
 export const MEDIA_STALL_TIMEOUT_MS = 60_000
 /** 单张图片的最大体积（字节），避免异常响应撑爆磁盘 */
-export const MAX_IMAGE_BYTES = 512 * 1024 * 1024
+export const MAX_IMAGE_BYTES = 128 * 1024 * 1024
 /** 进度日志间隔 */
 export const PROGRESS_LOG_INTERVAL_MS = 5_000
 /** 失败记录保留时长 */
