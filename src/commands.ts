@@ -75,7 +75,7 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
       })
     })
 
-  ctx.command('eh.download <input:text>', '下载画廊（ID、链接或图片页链接）')
+  ctx.command('eh.download <input:string>', '下载画廊（ID、链接或图片页链接）')
     .alias('eh下载', 'ehdownload', 'eh download')
     .option('pdf', '-p 输出为 PDF')
     .option('zip', '-z 输出为 ZIP')
