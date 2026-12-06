@@ -6,6 +6,7 @@ import path from 'node:path'
 import type { Context } from 'koishi'
 import type {} from '@koishijs/plugin-console'
 import type { Config } from './config'
+import { normalizeConfig } from './config'
 import { PLUGIN_VERSION, SITES } from './constants'
 import { installLinkRecognition } from './middleware'
 import { EhPlugin } from './plugin'
@@ -57,6 +58,9 @@ async function cleanupWorkDir(downloadPath: string): Promise<void> {
   const now = Date.now()
   for (const entry of entries) {
     if (entry === 'cache') continue
+    // 只清理插件自己创建的「gid-标题」工作目录，避免用户把 downloadPath
+    // 指到公共目录时误删其他内容
+    if (!/^\d+-/.test(entry)) continue
     const target = path.join(downloadPath, entry)
     try {
       const info = await fs.stat(target)
@@ -70,7 +74,8 @@ async function cleanupWorkDir(downloadPath: string): Promise<void> {
   if (removed) logger.info(`已清理 ${removed} 个过期工作目录`)
 }
 
-export function apply(ctx: Context, config: Config): void {
+export function apply(ctx: Context, rawConfig: Config): void {
+  const config = normalizeConfig(rawConfig)
   setLoggerLevel(Boolean(config.debug))
   config.downloadPath = resolveDownloadPath(ctx.baseDir, config.downloadPath)
   const plugin = new EhPlugin(ctx, config, config.downloadPath)

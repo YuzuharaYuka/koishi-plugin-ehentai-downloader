@@ -339,8 +339,8 @@ export function normalizeConfig(config: Config): Config {
   if (!['auto', 'forward', 'single'].includes(config.imageSendMode)) result.imageSendMode = 'auto'
   if (!['file', 'buffer'].includes(config.fileSendMethod)) result.fileSendMethod = DEFAULT_FILE_SEND_METHOD
 
-  result.downloadConcurrency = clamp(toInt(config.downloadConcurrency, DEFAULT_CONCURRENCY), 1, 8)
-  result.requestInterval = clamp(toInt(config.requestInterval, DEFAULT_PAGE_INTERVAL_MS), 200, 5000)
+  result.downloadConcurrency = clamp(toInt(config.downloadConcurrency, DEFAULT_CONCURRENCY), 1, 10)
+  result.requestInterval = clamp(toInt(config.requestInterval, DEFAULT_PAGE_INTERVAL_MS), 100, 5000)
   result.downloadTimeout = clamp(toInt(config.downloadTimeout, DEFAULT_TIMEOUT_SECONDS), 10, 600)
   result.downloadRetries = clamp(toInt(config.downloadRetries, DEFAULT_RETRIES), 0, 5)
   result.retryDelay = clamp(toInt(config.retryDelay, DEFAULT_RETRY_DELAY_SECONDS), 0, 60)

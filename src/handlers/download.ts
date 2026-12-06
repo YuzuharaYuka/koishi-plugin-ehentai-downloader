@@ -204,9 +204,16 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
 
   if (outcome.options.format === 'img') {
     const caption = `${summary}（${site ? `${site}·` : ''}${gallery.title}）`
-    await session.send(caption)
-    await sendImages(session, config, outcome.imageFiles)
-    if (outcome.partialDir) await removePath(outcome.partialDir)
+    try {
+      await session.send(caption)
+      await sendImages(session, config, outcome.imageFiles)
+    } catch (error) {
+      logger.warn(`[发送] 逐张图片发送失败: ${getErrorMessage(error)}`)
+      await session.send(MESSAGES.imageSendFailed).catch(() => undefined)
+    } finally {
+      // 无论发送成功与否都清理，避免失败时把整本 pages 留在磁盘上
+      if (outcome.partialDir) await removePath(outcome.partialDir)
+    }
   } else if (outcome.filePath) {
     const filePath = outcome.filePath
     const filename = path.basename(filePath)

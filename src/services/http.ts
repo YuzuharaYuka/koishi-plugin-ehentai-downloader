@@ -9,7 +9,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import type { Config } from '../config'
 import type { Site } from '../types'
-import { FORUM_HOST, MAX_IMAGE_BYTES, PAGE_REQUEST_TIMEOUT_MS, SITES, USER_AGENT } from '../constants'
+import { FORUM_HOST, MAX_IMAGE_BYTES, SITES, USER_AGENT } from '../constants'
 import {
   ensureDir,
   extensionFromContentType,
@@ -24,9 +24,6 @@ import {
   sleepAbortable,
 } from '../utils'
 import { TaskCancelledError } from './task'
-
-/** 图片总超时放宽到 30 分钟，真正的兜底是闲置超时 */
-const MEDIA_TOTAL_TIMEOUT_MS = 30 * 60 * 1000
 
 export class SiteAuthError extends Error {
   constructor(message: string) {
@@ -192,7 +189,7 @@ export class EhHttpClient {
 
   /** 抓取 HTML 页面 */
   async fetchText(url: string, options: RequestOptions = {}): Promise<{ html: string; finalUrl: string }> {
-    const timeout = options.timeoutMs ?? PAGE_REQUEST_TIMEOUT_MS
+    const timeout = options.timeoutMs ?? this.config.downloadTimeout * 1000
     const startedAt = Date.now()
     if (!options.skipRateLimit) await this.limiter.wait(options.signal)
 
@@ -228,7 +225,7 @@ export class EhHttpClient {
       response = await this.ctx.http<ArrayBuffer>(url, {
         headers: this.headersFor(url, options.referer, 'image/avif,image/webp,image/png,image/*,*/*;q=0.8'),
         responseType: 'arraybuffer',
-        timeout: options.timeoutMs ?? PAGE_REQUEST_TIMEOUT_MS,
+        timeout: options.timeoutMs ?? this.config.downloadTimeout * 1000,
         signal: options.signal,
         redirect: 'follow',
       })
@@ -268,7 +265,7 @@ export class EhHttpClient {
       const response = await this.ctx.http<ArrayBuffer>(url, {
         headers: this.headersFor(url, referer, 'image/avif,image/webp,image/png,image/*,*/*;q=0.8'),
         responseType: 'arraybuffer',
-        timeout: options.timeoutMs ?? MEDIA_TOTAL_TIMEOUT_MS,
+        timeout: options.timeoutMs ?? this.config.downloadTimeout * 1000,
         signal,
         redirect: 'follow',
       })
@@ -315,7 +312,7 @@ export class EhHttpClient {
       const response = await this.ctx.http<string>(`${SITES[site].origin}/`, {
         headers: this.headersFor(`${SITES[site].origin}/`),
         responseType: 'text',
-        timeout: PAGE_REQUEST_TIMEOUT_MS,
+        timeout: this.config.downloadTimeout * 1000,
       })
       const finalUrl = response.url ?? ''
       if (isForumUrl(finalUrl, FORUM_HOST)) return 'invalid'
