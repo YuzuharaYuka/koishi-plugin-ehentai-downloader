@@ -40,7 +40,7 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
     .usage('使用 `eh.help` 查看子指令，或直接发送画廊链接（需开启链接自动识别）。')
 
   ctx.command('eh.search [query:text]', '按关键词搜索画廊')
-    .alias('eh搜索', 'ehsearch')
+    .alias('eh搜索', 'ehsearch', 'eh search')
     .option('category', '-c <category:string> 只搜索指定分类，多个用逗号分隔')
     .option('language', '-l <language:string> 语言筛选：chinese、japanese、english、korean、translated')
     .option('limit', '-n <count:number> 本次展示条数（覆盖配置值）')
@@ -76,7 +76,7 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
     })
 
   ctx.command('eh.download <input:text>', '下载画廊（ID、链接或图片页链接）')
-    .alias('eh下载', 'ehdownload')
+    .alias('eh下载', 'ehdownload', 'eh download')
     .option('pdf', '-p 输出为 PDF')
     .option('zip', '-z 输出为 ZIP')
     .option('image', '-i 输出为图片')
@@ -110,7 +110,7 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
     })
 
   ctx.command('eh.toplist [type:text]', '查看排行榜（仅表站）')
-    .alias('eh排行', 'ehtoplist')
+    .alias('eh排行', 'ehtoplist', 'eh toplist')
     .option('page', '-p <page:number> 页码')
     .usage(`可用类型: ${Object.keys(TOPLIST_LABELS).join('、')}。\n示例: eh.toplist past-month`)
     .example('eh.toplist all-time')
@@ -123,7 +123,7 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
     })
 
   ctx.command('eh.popular', '查看当前热门画廊')
-    .alias('eh热门', 'ehpopular')
+    .alias('eh热门', 'ehpopular', 'eh popular')
     .usage('示例: eh.popular')
     .action(async ({ session }) => {
       if (!session) return
@@ -133,14 +133,14 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
     })
 
   ctx.command('eh.random', '随机抽一个画廊')
-    .alias('eh随机', 'ehrandom')
+    .alias('eh随机', 'ehrandom', 'eh random')
     .action(async ({ session }) => {
       if (!session) return
       await handleRandom(session, getPlugin())
     })
 
   ctx.command('eh.info <input:text>', '查看单个画廊的详细信息')
-    .alias('eh详情', 'ehinfo')
+    .alias('eh详情', 'ehinfo', 'eh info')
     .example('eh.info 4281216')
     .action(async ({ session }, input) => {
       if (!session) return
@@ -150,15 +150,15 @@ export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {
       await handleGalleryInfo(session, plugin, value)
     })
 
-  ctx.command('eh.cancel', '取消当前会话进行中的下载')
-    .alias('eh取消', 'ehcancel')
+  ctx.command('eh.cancel', '取消当前会话所有进行中的下载')
+    .alias('eh取消', 'ehcancel', 'eh cancel')
     .action(async ({ session }) => {
       if (!session) return
       await handleCancel(session, getPlugin())
     })
 
-  ctx.command('eh.retry', '重试最近一次下载失败的页面')
-    .alias('eh重试', 'ehretry')
+  ctx.command('eh.retry', '以图片补下最近一次下载失败的页面')
+    .alias('eh重试', 'ehretry', 'eh retry')
     .action(async ({ session }) => {
       if (!session) return
       await handleRetry(session, getPlugin())

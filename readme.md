@@ -21,9 +21,9 @@ npm install koishi-plugin-ehentai-downloader
 | `eh.info` | `eh详情` | 查看画廊详情 |
 | `eh.toplist` | `eh排行` | 榜单，`all-time` / `past-year` / `past-month` / `yesterday`，`-p` 页码 |
 | `eh.popular` | `eh热门` | 当前热门 |
-| `eh.random` | `eh随机` | 随机抽一个画廊，回 `Y` 下载 |
-| `eh.cancel` | `eh取消` | 取消进行中的下载 |
-| `eh.retry` | `eh重试` | 补下最近一次失败的页 |
+| `eh.random` | `eh随机` | 随机抽一个画廊，回 `Y` 下载、`F` 换一个 |
+| `eh.cancel` | `eh取消` | 取消当前会话所有进行中的下载 |
+| `eh.retry` | `eh重试` | 以图片补下最近一次失败的页 |
 
 ```text
 eh.search master tigress -n 9

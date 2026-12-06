@@ -161,9 +161,9 @@ export async function executeDownload(
   gallery: GalleryDetail,
   options: DownloadOptions,
 ): Promise<void> {
-  const key = sessionKey(session)
+  const scope = sessionKey(session)
   const dir = plugin.downloads.dirFor(gallery)
-  const task = plugin.tasks.start(key, gallery, options, dir)
+  const task = plugin.tasks.start(scope, gallery, options, dir)
 
   try {
     const outcome = await plugin.downloads.download(task, {
@@ -173,7 +173,7 @@ export async function executeDownload(
       },
     })
     if (outcome.failedIndexes.length) {
-      plugin.tasks.setFailed(key, { gallery, options, dir, indexes: outcome.failedIndexes })
+      plugin.tasks.setFailed(scope, { gallery, options, dir, indexes: outcome.failedIndexes })
     }
     await deliverOutcome(session, plugin.config, outcome)
   } catch (error) {
@@ -189,11 +189,8 @@ export async function executeDownload(
         await session.send(`下载失败：${formatNetworkError(error)}。请稍后重试。`)
       }
     }
-    if (task.failedIndexes.length) {
-      plugin.tasks.setFailed(key, { gallery, options, dir, indexes: [...task.failedIndexes].sort((a, b) => a - b) })
-    }
   } finally {
-    plugin.tasks.finish(key, task)
+    plugin.tasks.finish(task.key, task)
   }
 }
 
@@ -317,23 +314,31 @@ export async function handleRandom(session: Session, plugin: EhPlugin): Promise<
     return
   }
   await session.send(quote(session) + '正在随机选取画廊…')
-  let gallery: GalleryDetail
-  try {
-    gallery = await plugin.galleries.random()
-  } catch (error) {
-    logger.warn(`[随机] 失败: ${getErrorMessage(error)}`)
-    await session.send(`随机画廊获取失败：${formatNetworkError(error)}。`)
+  while (true) {
+    let gallery: GalleryDetail
+    try {
+      gallery = await plugin.galleries.random()
+    } catch (error) {
+      logger.warn(`[随机] 失败: ${getErrorMessage(error)}`)
+      await session.send(`随机画廊获取失败：${formatNetworkError(error)}。`)
+      return
+    }
+    await sendGalleryCard(session, plugin, gallery)
+    const answer = await promptAnswer(session, plugin.config.promptTimeout * 1000)
+    if (!answer) {
+      await session.send(MESSAGES.promptTimeout)
+      return
+    }
+    const text = answer.trim()
+    if (/^(y|yes|下载|下|好|是)$/i.test(text)) {
+      await session.execute(`eh.download ${gallery.gid}`)
+      return
+    }
+    if (/^(f|换|换一个|下一个|next)$/i.test(text)) {
+      await session.send(quote(session) + '正在随机选取画廊…')
+      continue
+    }
+    await session.send('已取消。')
     return
   }
-  await sendGalleryCard(session, plugin, gallery)
-  const answer = await promptAnswer(session, plugin.config.promptTimeout * 1000)
-  if (!answer) {
-    await session.send(MESSAGES.promptTimeout)
-    return
-  }
-  if (/^(y|yes|下载|下|好|是)$/i.test(answer)) {
-    await session.execute(`eh.download ${gallery.gid}`)
-    return
-  }
-  await session.send('已取消。')
 }

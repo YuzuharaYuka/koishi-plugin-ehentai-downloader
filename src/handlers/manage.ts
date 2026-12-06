@@ -5,20 +5,25 @@ import type { Session } from 'koishi'
 import { MESSAGES, SITES } from '../constants'
 import type { EhPlugin } from '../plugin'
 import { logger, formatNetworkError, getErrorMessage } from '../utils'
-import { quote, sessionKey } from './common'
+import { formatFailedPages, quote, sessionKey } from './common'
 import { executeDownload } from './download'
 import { GalleryNotFoundError, GalleryExpungedError, GalleryUnsupportedError } from '../services/gallery'
 import { SiteAuthError } from '../services/http'
 
 export async function handleCancel(session: Session, plugin: EhPlugin): Promise<void> {
-  const key = sessionKey(session)
-  const task = plugin.tasks.cancel(key)
-  if (!task) {
+  const cancelled = plugin.tasks.cancelScope(sessionKey(session))
+  if (!cancelled.length) {
     await session.send(MESSAGES.noActiveTask)
     return
   }
-  const seconds = Math.round((Date.now() - task.startedAt) / 1000)
-  await session.send(`${MESSAGES.cancelRequested}（画廊 ${task.gallery.gid}，已进行 ${seconds}s）`)
+  if (cancelled.length === 1) {
+    const task = cancelled[0]
+    const seconds = Math.round((Date.now() - task.startedAt) / 1000)
+    await session.send(`${MESSAGES.cancelRequested}（画廊 ${task.gallery.gid}，已进行 ${seconds}s）`)
+    return
+  }
+  const list = cancelled.map((task) => task.gallery.gid).join('、')
+  await session.send(`正在取消 ${cancelled.length} 个下载：画廊 ${list}…`)
 }
 
 export async function handleRetry(session: Session, plugin: EhPlugin): Promise<void> {
@@ -32,13 +37,17 @@ export async function handleRetry(session: Session, plugin: EhPlugin): Promise<v
     await session.send(MESSAGES.noFailedTask)
     return
   }
-  await session.send(quote(session) + MESSAGES.retryStarted)
+  const pages = formatFailedPages(record.indexes)
+  await session.send(quote(session) + `正在重试画廊 ${record.gallery.gid} 的 ${record.indexes.length} 页（页码 ${pages}）…`)
 
   try {
     const origin = SITES[record.gallery.site].origin
     const revalidated = await plugin.galleries.resolve(`${origin}/g/${record.gallery.gid}/${record.gallery.token}/`)
     await executeDownload(session, plugin, revalidated, {
       ...record.options,
+      // 与 NH 对齐：失败页统一以图片补发，避免生成只含失败页的 PDF/ZIP
+      format: 'img',
+      password: undefined,
       indexes: record.indexes,
     })
   } catch (error) {

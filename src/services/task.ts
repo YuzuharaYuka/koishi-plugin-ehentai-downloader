@@ -1,5 +1,8 @@
 /**
  * 下载任务登记表：支持取消、部分失败记录（供“只补下失败页”使用）。
+ *
+ * 以「平台:频道:用户」为作用域，每个画廊一个任务（作用域 + gid）。
+ * 同一会话可以同时下载不同画廊；只有重复下载同一本时才取消旧任务。
  */
 import type { DownloadOptions, GalleryDetail } from '../types'
 import { FAILED_RECORD_TTL_MS } from '../constants'
@@ -16,9 +19,9 @@ export class DownloadTask {
   readonly controller = new AbortController()
   cancelled = false
   downloaded = 0
-  failedIndexes: number[] = []
 
   constructor(
+    /** 任务唯一键：`${作用域}#${gid}` */
     readonly key: string,
     readonly gallery: GalleryDetail,
     readonly options: DownloadOptions,
@@ -52,44 +55,64 @@ export interface FailedRecord {
   at: number
 }
 
+/** 作用域与 gid 拼成任务键；用 `#` 分隔，避免与 `platform:guild:user` 冲突 */
+function taskKey(scope: string, galleryId: string | number): string {
+  return `${scope}#${galleryId}`
+}
+
 export class TaskStore {
   private readonly tasks = new Map<string, DownloadTask>()
   private readonly failed = new Map<string, FailedRecord>()
 
-  /** 同一会话只保留一个任务，新任务会取消旧任务 */
-  start(key: string, gallery: GalleryDetail, options: DownloadOptions, dir: string): DownloadTask {
-    this.cancel(key)
+  /** 开始一个任务；同一作用域下只有同一画廊的旧任务会被取消 */
+  start(scope: string, gallery: GalleryDetail, options: DownloadOptions, dir: string): DownloadTask {
+    const key = taskKey(scope, gallery.gid)
+    this.tasks.get(key)?.cancel()
     const task = new DownloadTask(key, gallery, options, dir)
     this.tasks.set(key, task)
     return task
   }
 
-  get(key: string): DownloadTask | undefined {
-    return this.tasks.get(key)
+  get(scope: string, galleryId: string | number): DownloadTask | undefined {
+    return this.tasks.get(taskKey(scope, galleryId))
   }
 
-  cancel(key: string): DownloadTask | undefined {
-    const task = this.tasks.get(key)
-    task?.cancel()
+  /** 取消同一作用域下某个画廊的任务 */
+  cancel(scope: string, galleryId: string | number): DownloadTask | undefined {
+    const task = this.tasks.get(taskKey(scope, galleryId))
+    if (!task) return undefined
+    task.cancel()
     return task
+  }
+
+  /** 取消同一作用域下所有进行中的任务（`eh.cancel` 使用） */
+  cancelScope(scope: string): DownloadTask[] {
+    const prefix = `${scope}#`
+    const cancelled: DownloadTask[] = []
+    for (const [key, task] of this.tasks) {
+      if (!key.startsWith(prefix)) continue
+      task.cancel()
+      cancelled.push(task)
+    }
+    return cancelled
   }
 
   finish(key: string, task: DownloadTask): void {
     if (this.tasks.get(key) === task) this.tasks.delete(key)
   }
 
-  setFailed(key: string, record: Omit<FailedRecord, 'at'>): void {
+  setFailed(scope: string, record: Omit<FailedRecord, 'at'>): void {
     if (!record.indexes.length) {
-      this.failed.delete(key)
+      this.failed.delete(scope)
       return
     }
-    this.failed.set(key, { ...record, at: Date.now() })
+    this.failed.set(scope, { ...record, at: Date.now() })
   }
 
-  takeFailed(key: string): FailedRecord | undefined {
-    const record = this.failed.get(key)
+  takeFailed(scope: string): FailedRecord | undefined {
+    const record = this.failed.get(scope)
     if (!record) return undefined
-    this.failed.delete(key)
+    this.failed.delete(scope)
     if (Date.now() - record.at > FAILED_RECORD_TTL_MS) return undefined
     return record
   }
