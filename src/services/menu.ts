@@ -667,7 +667,9 @@ export class MenuRenderer {
   private rangeText(_count: number, options: ListMenuOptions): string {
     const parts: string[] = []
     if (options.total) parts.push(`共 ${formatCount(options.total)} 个结果`)
-    parts.push(`第 ${options.page}/${Math.max(options.page, options.pageCount)} 页`)
+    parts.push(options.pageCount > 0
+      ? `第 ${options.page}/${Math.max(options.page, options.pageCount)} 页`
+      : `第 ${options.page} 页`)
     return parts.join('  ·  ')
   }
 

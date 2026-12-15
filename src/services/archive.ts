@@ -24,6 +24,8 @@ export interface CompressionOptions {
 
 export interface PackageOptions {
   password?: string
+  /** 用于取消打包；取消后调用方负责清理已生成文件 */
+  signal?: AbortSignal
   /** PDF 内页长边上限，0 或省略表示不缩放 */
   maxEdge?: number
   compression?: CompressionOptions
@@ -120,15 +122,23 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
     output.on('finish', () => resolve())
     output.on('error', reject)
   })
+  // 流可能在真正 await 前就报错；提前挂 handler，避免未处理拒绝打断进程。
+  finished.catch(() => undefined)
   doc.pipe(output)
 
   // 预读若干页后按顺序写入：解码与编码在等待上一页写入时已经并行完成
   const concurrency = Math.max(1, Math.min(IMAGE_PROCESS_CONCURRENCY, pages.length))
-  const inflight: Promise<PdfReady | undefined>[] = []
+  const inflight: Promise<{ ok: true; value: PdfReady | undefined } | { ok: false; error: unknown }>[] = []
   let cursor = 0
   const fill = () => {
     while (inflight.length < concurrency && cursor < pages.length) {
-      inflight.push(preparePdfPage(pages[cursor++], maxEdge, compression))
+      // 每个预取 Promise 必须立即挂上 rejection handler；否则后面某一页先失败时，
+      // 还在等待前页的 Promise 会成为 unhandledRejection，可能直接带走 Node 进程。
+      const promise = preparePdfPage(pages[cursor++], maxEdge, compression).then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error }),
+      )
+      inflight.push(promise)
     }
   }
   fill()
@@ -137,7 +147,10 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
   let processed = 0
   try {
     while (inflight.length) {
-      const ready = await inflight.shift()
+      if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
+      const result = await inflight.shift()!
+      if (!result.ok) throw result.error
+      const ready = result.value
       if (ready) {
         const scale = maxEdge > 0 ? Math.min(1, maxEdge / Math.max(ready.width, ready.height)) : 1
         const width = Math.round(ready.width * scale)
@@ -153,9 +166,11 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
     if (!written) throw new Error('没有可写入 PDF 的页面')
     doc.end()
     await finished
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
   } catch (error) {
-    doc.end()
+    try { doc.end() } catch {}
     await removePath(outPath)
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
     throw new Error(`生成 PDF 失败: ${getErrorMessage(error)}`)
   }
 
@@ -201,18 +216,25 @@ export async function buildZip(pages: PageFile[], outPath: string, options: Pack
     zip.on('error', reject)
     zip.on('warning', (warning) => logger.debug(`[ZIP] ${warning.message}`))
   })
+  finished.catch(() => undefined)
   zip.pipe(output)
 
   const width = Math.max(3, String(pages.length).length)
   try {
     for (const [position, page] of pages.entries()) {
+      if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
       zip.file(page.path, { name: `${String(page.index).padStart(width, '0')}.${page.extension}` })
       options.onProgress?.(position + 1, pages.length)
     }
     await zip.finalize()
     await finished
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
   } catch (error) {
+    ;(zip as unknown as { abort?: () => void }).abort?.()
+    output.destroy()
+    await finished.catch(() => undefined)
     await removePath(outPath)
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
     throw new Error(`生成 ZIP 失败: ${getErrorMessage(error)}`)
   }
 

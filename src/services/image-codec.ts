@@ -35,15 +35,17 @@ export async function decodeImage(buffer: Buffer): Promise<Image | undefined> {
   const image = new Image()
   image.src = buffer
   try {
-    await Promise.race([
-      new Promise<void>((resolve, reject) => {
-        image.onload = () => resolve()
-        image.onerror = () => reject(new Error('decode failed'))
-      }),
-      new Promise<void>((_, reject) => {
-        setTimeout(() => reject(new Error('decode timeout')), DECODE_TIMEOUT_MS)
-      }),
-    ])
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('decode timeout')), DECODE_TIMEOUT_MS)
+      image.onload = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+      image.onerror = () => {
+        clearTimeout(timer)
+        reject(new Error('decode failed'))
+      }
+    })
     return image.width && image.height ? image : undefined
   } catch (error) {
     logger.debug(`[图片] 解码失败: ${getErrorMessage(error)}`)

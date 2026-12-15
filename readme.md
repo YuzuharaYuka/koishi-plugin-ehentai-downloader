@@ -60,7 +60,7 @@ eh.download https://e-hentai.org/g/4280941/11f8979b01/ -z -r 1-20
 ## 说明
 
 - 站点只提供两种图：原图（多为 2000–4000px 的 PNG）和页面缩放版（1280–2048px）。默认取缩放版，`-q original` 取原图。
-- 图片按 `downloadConcurrency` 并发下载，页面请求按 `requestInterval`（默认 300ms）串行发出。默认值实测约 2.5 页/秒；调低间隔或调高并发更快，也更容易被 509。
+- 图片按 `downloadConcurrency` 并发下载，页面请求按 `requestInterval`（默认 200ms）串行发出。默认值实测约 2.5 页/秒；调低间隔或调高并发更快，也更容易被 509。
 - PDF 内页统一转成 JPEG（`imageCompression` 控制质量与长边，小于 `threshold` 的 JPEG 直接嵌入），ZIP 保留原文件。
 - 下载规模只按页数限制（`maxPages`），不设体积上限。
 - 进度写日志，聊天里只发结果；打开 `debug` 可看到 `[请求]`、`[列表]`、`[取图]`、`[下载]` 日志。

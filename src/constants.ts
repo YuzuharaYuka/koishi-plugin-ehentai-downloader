@@ -6,7 +6,7 @@ import type { ImageQuality, OutputFormat, Site } from './types'
 
 export const PLUGIN_NAME = 'ehentai-downloader'
 export const PACKAGE_NAME = `koishi-plugin-${PLUGIN_NAME}`
-export const PLUGIN_VERSION = '1.1.3'
+export const PLUGIN_VERSION = '1.1.4'
 export const PLUGIN_HOMEPAGE = 'https://www.npmjs.com/package/koishi-plugin-ehentai-downloader'
 
 /** 站点基本信息 */
@@ -382,6 +382,7 @@ export const MESSAGES = {
   emptySearchQuery: '请输入搜索关键词，或使用 `-c` 指定分类后搜索。',
   searching: '正在搜索…',
   searchFailed: '搜索失败，请稍后重试。',
+  loadMoreFailed: '加载更多结果失败，请稍后重试。',
   noResults: '没有找到匹配的画廊。',
   noMoreResults: '没有更多结果了。',
   searchPageInvalid: '该页结果无法解析，请重新搜索。',
@@ -394,6 +395,7 @@ export const MESSAGES = {
   galleryLoginRequired: '需要里站登录凭据才能访问该画廊，请在插件配置中填写里站 Cookie。',
   mpvOnly: '该画廊只能在多页查看器中浏览，当前账号没有权限，无法下载。',
   tooManyPages: '画廊页数超过配置的上限，请使用 `-r` 指定页码范围后再试。',
+  tooManySelectedPages: '所选页数超过配置的单次下载上限，请缩小 `-r` 范围或调高 `maxPages`。',
 
   downloadStarted: '已开始下载',
   downloadPreparing: '正在准备下载…',

@@ -108,8 +108,14 @@ export class GalleryService {
     if (imageMatch) {
       const gid = parseInt(imageMatch[2], 10)
       const site = this.http.siteOfUrl(trimmed)
-      const token = await this.resolveTokenFromImagePage(trimmed, gid, signal)
-      return this.loadGallery(site, gid, token, signal)
+      return this.withSiteFallback(site, async (targetSite) => {
+        // 图片页没有 token 字段，解析前就可能撞到登录页/403。同样要放进站点回退里，
+        // 在备用站点用同一路径重新取 token；否则 site=auto 的 /s/ 链接永远不会回退。
+        const parsed = new URL(trimmed)
+        const targetUrl = `${this.http.origin(targetSite)}${parsed.pathname}${parsed.search}`
+        const token = await this.resolveTokenFromImagePage(targetUrl, gid, signal)
+        return this.loadGallery(targetSite, gid, token, signal)
+      })
     }
 
     const urlMatch = GALLERY_URL_REGEX.exec(trimmed)
@@ -205,6 +211,25 @@ export class GalleryService {
     this.cache.memorySet(cacheKey, result, SEARCH_CACHE_TTL_MS)
     logger.debug(`[列表] ${actualSite} 解析 ${result.items.length} 条，下一页 ${result.nextUrl ? '有' : '无'}`)
     return result
+  }
+
+  /** 翻到当前列表的下一页；和首页搜索一样，登录失效时尝试备用站点。 */
+  async searchNext(current: SearchResult, signal?: AbortSignal): Promise<SearchResult | undefined> {
+    if (!current.nextUrl) return undefined
+    const candidates = this.siteCandidates(current.site)
+    let lastError: unknown
+    for (const [index, candidate] of candidates.entries()) {
+      try {
+        const parsed = new URL(current.nextUrl)
+        const url = `${this.http.origin(candidate)}${parsed.pathname}${parsed.search}`
+        return await this.searchUrl(url, candidate, signal)
+      } catch (error) {
+        lastError = error
+        if (!(error instanceof SiteAuthError) || index === candidates.length - 1) throw error
+        logger.debug(`[翻页] ${candidate} 访问失败，尝试备用站点: ${getErrorMessage(error)}`)
+      }
+    }
+    throw lastError
   }
 
   /** 排行榜（仅表站提供，参数 tl 见 TOPLIST_TL） */

@@ -128,7 +128,12 @@ export async function handleDownload(session: Session, plugin: EhPlugin, input: 
   const gallery = await resolveGallery(session, plugin, target)
   if (!gallery) return
 
-  const quality = normalizeQuality(flags.quality) ?? config.imageQuality
+  const explicitQuality = normalizeQuality(flags.quality)
+  if (flags.quality?.trim() && !explicitQuality) {
+    await session.send('无效的图片质量，可用值：original、resized。')
+    return
+  }
+  const quality = explicitQuality ?? config.imageQuality
   const passwordInFlags = flags.key?.trim() || undefined
   const password = flags.noPassword ? undefined : passwordInFlags ?? (config.defaultPassword || undefined)
 
@@ -146,8 +151,9 @@ export async function handleDownload(session: Session, plugin: EhPlugin, input: 
     indexes: range.indexes,
   }
 
-  if (!range.indexes && config.maxPages > 0 && gallery.pages && gallery.pages > config.maxPages) {
-    await session.send(MESSAGES.tooManyPages)
+  const selectedCount = range.indexes?.length ?? gallery.pages ?? 0
+  if (config.maxPages > 0 && selectedCount > config.maxPages) {
+    await session.send(range.indexes ? MESSAGES.tooManySelectedPages : MESSAGES.tooManyPages)
     return
   }
 
@@ -172,11 +178,32 @@ export async function executeDownload(
         if (done === total) logger.debug(`[下载] 画廊 ${gallery.gid}: 打包完成 ${done}/${total}`)
       },
     })
-    if (outcome.failedIndexes.length) {
-      plugin.tasks.setFailed(scope, { gallery, options, dir, indexes: outcome.failedIndexes })
+    task.throwIfCancelled()
+    const previous = plugin.tasks.peekFailed(scope)
+    let pending = previous?.gallery.gid === gallery.gid ? [...previous.indexes] : []
+    if (options.indexes?.length) {
+      const attempted = new Set(options.indexes)
+      pending = pending.filter((index) => !attempted.has(index))
+    } else {
+      // 本次是整本下载：旧记录的页面都已被重新尝试，不再保留旧失败页。
+      pending = []
     }
-    await deliverOutcome(session, plugin.config, outcome)
+    const mergedFailures = [...new Set([...pending, ...outcome.failedIndexes])].sort((a, b) => a - b)
+    if (mergedFailures.length) {
+      plugin.tasks.setFailed(scope, { gallery, options, dir, indexes: mergedFailures })
+    } else {
+      plugin.tasks.clearFailed(scope, gallery.gid)
+    }
+    if (outcome.successCount === 0) {
+      const failedSummary = outcome.failedIndexes.length
+        ? `（失败页码: ${formatFailedPages(outcome.failedIndexes)}，发送 eh.retry 可只补下这些页）`
+        : ''
+      await session.send(`${MESSAGES.downloadNoPages}${failedSummary}`)
+      return
+    }
+    await deliverOutcome(session, plugin.config, outcome, task.signal)
   } catch (error) {
+    await removePath(task.dir)
     const cancelled = error instanceof Error && (error.name === 'TaskCancelledError' || isAbortError(error))
     if (cancelled) {
       await session.send(MESSAGES.downloadCancelled)
@@ -191,10 +218,13 @@ export async function executeDownload(
     }
   } finally {
     plugin.tasks.finish(task.key, task)
+    // 发送失败时会刻意保留文件供用户手动取用，此时目录非空，rmdir 会失败并被忽略。
+    await fs.rmdir(task.dir).catch(() => undefined)
   }
 }
 
-async function deliverOutcome(session: Session, config: Config, outcome: DownloadOutcome): Promise<void> {
+async function deliverOutcome(session: Session, config: Config, outcome: DownloadOutcome, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   const { gallery } = outcome
   const summary = formatOutcomeSummary(outcome.successCount, outcome.elapsedMs)
   const site = gallerySiteLabel(gallery)
@@ -203,8 +233,11 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
     const caption = `${summary}（${site ? `${site}·` : ''}${gallery.title}）`
     try {
       await session.send(caption)
-      await sendImages(session, config, outcome.imageFiles)
+      signal?.throwIfAborted()
+      await sendImages(session, config, outcome.imageFiles, signal)
+      signal?.throwIfAborted()
     } catch (error) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('任务已取消')
       logger.warn(`[发送] 逐张图片发送失败: ${getErrorMessage(error)}`)
       await session.send(MESSAGES.imageSendFailed).catch(() => undefined)
     } finally {
@@ -217,6 +250,7 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
     const sizeBytes = await fs.stat(filePath).then((stat) => stat.size).catch(() => 0)
     const size = sizeBytes ? formatBytes(sizeBytes) : undefined
     await session.send(`${summary}${size ? ` · ${size}` : ''}${formatPasswordLine(outcome.options.password)}`)
+    signal?.throwIfAborted()
 
     const asBuffer = config.fileSendMethod === 'buffer'
     if (asBuffer && sizeBytes > BUFFER_WARN_SIZE) {
@@ -224,10 +258,12 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
     }
 
     try {
+      signal?.throwIfAborted()
       await session.send(asBuffer
         ? h.file(await fs.readFile(filePath), filename.endsWith('.pdf') ? 'application/pdf' : 'application/zip', { title: filename })
         : h.file(pathToFileURL(filePath).href, { title: filename }))
     } catch (error) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('任务已取消')
       logger.warn(`[发送] ${filename} 失败: ${getErrorMessage(error)}`)
       await session.send(`${MESSAGES.fileSendFailed} ${filePath}。文件过大时可能是协议端的单帧上限导致，可以调小 imageCompression 的尺寸后重试。`)
       return
@@ -235,26 +271,31 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
     await removePath(filePath)
   }
 
+  signal?.throwIfAborted()
   if (outcome.failedIndexes.length) {
     await session.send(`有 ${outcome.failedIndexes.length} 页下载失败，页码为: ${formatFailedPages(outcome.failedIndexes)}。发送 eh.retry 可只补下这几页。`)
   }
 }
 
-async function sendImages(session: Session, config: Config, files: DownloadedPage[]): Promise<void> {
+async function sendImages(session: Session, config: Config, files: DownloadedPage[], signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
   const sorted = [...files].sort((a, b) => a.index - b.index)
   const forward = config.imageSendMode === 'forward'
     || (config.imageSendMode === 'auto' && supportsForward(session) && sorted.length > 1)
 
   if (forward) {
     for (let offset = 0; offset < sorted.length; offset += FORWARD_BATCH_SIZE) {
+      signal?.throwIfAborted()
       const batch = sorted.slice(offset, offset + FORWARD_BATCH_SIZE)
       const nodes = await Promise.all(batch.map(async (file) => {
         const buffer = await fs.readFile(file.path)
         return h.image(buffer, imageMime(file.extension))
       }))
       try {
+        signal?.throwIfAborted()
         await session.send(h('message', { forward: true }, nodes))
       } catch (error) {
+        if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('任务已取消')
         logger.warn(`[下载] 合并转发失败: ${getErrorMessage(error)}`)
         await session.send(MESSAGES.imageSendFailed)
         return
@@ -265,7 +306,9 @@ async function sendImages(session: Session, config: Config, files: DownloadedPag
   }
 
   for (const file of sorted) {
+    signal?.throwIfAborted()
     const buffer = await fs.readFile(file.path)
+    signal?.throwIfAborted()
     await session.send(h.image(buffer, imageMime(file.extension)))
     if (config.imageSendDelay > 0) await delay(config.imageSendDelay * 1000)
   }

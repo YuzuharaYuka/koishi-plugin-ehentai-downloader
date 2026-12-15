@@ -103,18 +103,35 @@ export class TaskStore {
 
   setFailed(scope: string, record: Omit<FailedRecord, 'at'>): void {
     if (!record.indexes.length) {
-      this.failed.delete(scope)
+      const current = this.failed.get(scope)
+      if (current?.gallery.gid === record.gallery.gid) this.failed.delete(scope)
       return
     }
     this.failed.set(scope, { ...record, at: Date.now() })
   }
 
-  takeFailed(scope: string): FailedRecord | undefined {
+  /** 查看失败记录但先不消费，供重试流程在解析成功后再清除 */
+  peekFailed(scope: string): FailedRecord | undefined {
     const record = this.failed.get(scope)
     if (!record) return undefined
-    this.failed.delete(scope)
-    if (Date.now() - record.at > FAILED_RECORD_TTL_MS) return undefined
+    if (Date.now() - record.at > FAILED_RECORD_TTL_MS) {
+      this.failed.delete(scope)
+      return undefined
+    }
     return record
+  }
+
+  takeFailed(scope: string): FailedRecord | undefined {
+    const record = this.peekFailed(scope)
+    if (record) this.failed.delete(scope)
+    return record
+  }
+
+  /** 下载全部成功时只清除同一画廊的旧失败记录，避免误删其他画廊的最近失败页 */
+  clearFailed(scope: string, galleryId?: number): void {
+    const record = this.failed.get(scope)
+    if (!record) return
+    if (galleryId === undefined || record.gallery.gid === galleryId) this.failed.delete(scope)
   }
 
   clear(): void {

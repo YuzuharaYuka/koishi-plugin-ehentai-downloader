@@ -6,7 +6,7 @@
 import type { Config } from '../config'
 import { MESSAGES, THUMBNAIL_WIDTH } from '../constants'
 import { parseImagePage } from '../parsers'
-import type { GalleryDetail, GalleryPageEntry, ImagePageInfo, Site } from '../types'
+import type { GalleryDetail, GalleryPageEntry, ImagePageInfo, ImageQuality, Site } from '../types'
 import { getErrorMessage, logger } from '../utils'
 import type { CacheStore } from './cache'
 import { EhHttpClient } from './http'
@@ -39,12 +39,17 @@ export class ImageService {
   ) {}
 
   /** 解析图片页，得到可下载地址（原图或缩放版） */
-  async resolvePage(gallery: GalleryDetail, entry: GalleryPageEntry, signal?: AbortSignal): Promise<ResolvedImage> {
+  async resolvePage(
+    gallery: GalleryDetail,
+    entry: GalleryPageEntry,
+    signal?: AbortSignal,
+    quality?: ImageQuality,
+  ): Promise<ResolvedImage> {
     const info = await this.getPageInfo(entry.pageUrl, gallery.site, signal)
     if (info.mpv) throw new ImageUnavailableError(MESSAGES.mpvOnly)
 
     // 原图走 fullimg，未登录会被重定向到登录页，此时直接用页面缩放版
-    const preferOriginal = this.config.imageQuality === 'original'
+    const preferOriginal = (quality ?? this.config.imageQuality) === 'original'
     const loggedIn = this.http.canLogin(gallery.site)
     const useOriginal = preferOriginal && loggedIn && Boolean(info.originalUrl)
     const url = useOriginal ? info.originalUrl : info.resizedUrl

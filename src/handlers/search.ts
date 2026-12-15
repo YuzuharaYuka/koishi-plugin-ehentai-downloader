@@ -44,14 +44,14 @@ export interface SearchRequest {
   category?: string
 }
 
-interface ListingSource {
+export interface ListingSource {
   first: SearchResult
   hasMore(current: SearchResult): boolean
   next(current: SearchResult): Promise<SearchResult | undefined>
   emptyHint?: string
 }
 
-interface ListingOptions {
+export interface ListingOptions {
   label?: string
   limit?: number
   showTags?: boolean
@@ -90,7 +90,7 @@ async function loadFirstPage(session: Session, plugin: EhPlugin, request: Search
     await session.send(category.error)
     return undefined
   }
-  const language = normalizeLanguage(request.language)
+  const language = normalizeLanguage(request.language ?? plugin.config.searchLanguage)
   const query = [request.query.trim(), LANGUAGE_QUERY[language as keyof typeof LANGUAGE_QUERY] ?? '']
     .filter(Boolean)
     .join(' ')
@@ -121,12 +121,7 @@ export async function handleSearch(session: Session, plugin: EhPlugin, request: 
     hasMore: (current) => Boolean(current.nextUrl),
     next: async (current) => {
       if (!current.nextUrl) return undefined
-      try {
-        return await plugin.galleries.searchUrl(current.nextUrl, current.site)
-      } catch (error) {
-        logger.warn(`[搜索] 翻页失败: ${getErrorMessage(error)}`)
-        return undefined
-      }
+      return plugin.galleries.searchNext(current)
     },
   }
   await runListing(session, plugin, source, { ...display, total: first.total })
@@ -161,16 +156,18 @@ export async function handleToplist(session: Session, plugin: EhPlugin, typeInpu
   const source: ListingSource = {
     first,
     hasMore: (current) => current.items.length >= TOPLIST_PAGE_SIZE,
-    next: async () => {
-      try {
-        const result = await plugin.galleries.toplist(tl, nextPage)
-        if (!result.items.length) return undefined
-        nextPage++
-        return result
-      } catch (error) {
-        logger.warn(`[榜单] 翻页失败: ${getErrorMessage(error)}`)
-        return undefined
-      }
+    next: async (current) => {
+      const result = await plugin.galleries.toplist(tl, nextPage)
+      if (!result.items.length) return undefined
+      // 站点超过最大页码后仍返回末页同样的 50 条；仅凭条数会无限重复追加。
+      const firstGid = result.items[0]?.gid
+      const lastGid = result.items[result.items.length - 1]?.gid
+      if (
+        result.pageUrl === current.pageUrl
+        || (firstGid !== undefined && firstGid === current.items[0]?.gid && lastGid === current.items[current.items.length - 1]?.gid)
+      ) return undefined
+      nextPage++
+      return result
     },
   }
   await runListing(session, plugin, source, { label: TOPLIST_LABELS[type as keyof typeof TOPLIST_LABELS] })
@@ -198,41 +195,73 @@ export async function handlePopular(session: Session, plugin: EhPlugin): Promise
 }
 
 /** 列表交互主循环 */
-async function runListing(session: Session, plugin: EhPlugin, source: ListingSource, options: ListingOptions = {}): Promise<void> {
+export async function runListing(session: Session, plugin: EhPlugin, source: ListingSource, options: ListingOptions = {}): Promise<void> {
   const config = plugin.config
-  const pages: SearchResult[] = [source.first]
   const menuStyle = options.menuStyle ?? config.menuStyle
   if (menuStyle !== 'text' && !canvasAvailable()) {
     logger.warn('[搜索] 缺少 @napi-rs/canvas，菜单改用文字列表')
   }
   const useMenu = menuStyle !== 'text' && canvasAvailable()
+  const displayLimit = options.limit ?? config.searchResultLimit
+  // 服务端每页条数（搜索 25、榜单 50）通常大于展示条数；必须在本地累积并按 offset 切片，
+  // 否则按 F 会直接跳走未展示的结果，热门列表的多余条目也永远访问不到。
+  const allItems: GalleryItem[] = [...source.first.items]
+  let serverPage = source.first
+  let serverHasMore = source.hasMore(source.first)
   let index = 0
   let misses = 0
   let needRender = true
 
+  const ensurePage = async (pageIndex: number): Promise<'ok' | 'end' | 'error'> => {
+    const needed = (pageIndex + 1) * displayLimit
+    while (allItems.length < needed && serverHasMore) {
+      let next: SearchResult | undefined
+      try {
+        next = await source.next(serverPage)
+      } catch (error) {
+        // 临时失败不能当作“已经翻到底”：保留 serverHasMore，用户再按 F 可以重试同一页。
+        logger.warn(`[列表] 翻页失败: ${getErrorMessage(error)}`)
+        return 'error'
+      }
+      if (!next || !next.items.length) {
+        serverHasMore = false
+        break
+      }
+      allItems.push(...next.items)
+      serverPage = next
+      serverHasMore = source.hasMore(next)
+    }
+    return allItems.length > pageIndex * displayLimit ? 'ok' : 'end'
+  }
+
   while (true) {
-    const current = pages[index]
-    if (!current) {
-      await session.send(MESSAGES.searchPageInvalid)
+    const loadStatus = await ensurePage(index)
+    if (loadStatus !== 'ok') {
+      await session.send(loadStatus === 'error' ? MESSAGES.loadMoreFailed : MESSAGES.searchPageInvalid)
       return
     }
-    const displayLimit = options.limit ?? config.searchResultLimit
-    const limit = Math.min(displayLimit, current.items.length)
-    const items = current.items.slice(0, limit)
+    const start = index * displayLimit
+    const limit = Math.min(displayLimit, allItems.length - start)
+    const items = allItems.slice(start, start + displayLimit)
     const hasPrev = index > 0
-    const hasNext = index < pages.length - 1 || source.hasMore(current)
+    const hasNext = start + items.length < allItems.length || serverHasMore
+    const total = options.total ?? (serverHasMore ? undefined : allItems.length)
+    const pageOptions: ListingOptions = { ...options, total }
     const forward = (options.useForward ?? config.useForwardForList) && supportsForward(session)
 
     if (needRender) {
       if (useMenu) {
-        const rendered = await buildListingMenu(plugin, items, index + 1, index + 1 + (hasNext ? 1 : 0), hasPrev, hasNext, options, menuStyle)
+        const totalPages = total !== undefined
+          ? Math.max(1, Math.ceil(total / displayLimit))
+          : 0
+        const rendered = await buildListingMenu(plugin, items, index + 1, totalPages, hasPrev, hasNext, pageOptions, menuStyle)
         if (rendered) {
           await session.send(h.image(rendered, 'image/jpeg'))
         } else {
-          await sendResult(session, buildListingNodes(plugin, items, index + 1, hasPrev, hasNext, options), forward)
+          await sendResult(session, buildListingNodes(plugin, items, index + 1, hasPrev, hasNext, pageOptions, start), forward)
         }
       } else {
-        await sendResult(session, buildListingNodes(plugin, items, index + 1, hasPrev, hasNext, options), forward)
+        await sendResult(session, buildListingNodes(plugin, items, index + 1, hasPrev, hasNext, pageOptions, start), forward)
       }
       needRender = false
     }
@@ -253,17 +282,17 @@ async function runListing(session: Session, plugin: EhPlugin, source: ListingSou
         await session.send(MESSAGES.noMoreResults)
         continue
       }
-      if (index + 1 < pages.length) {
-        index++
-      } else {
-        const next = await source.next(current)
-        if (!next) {
-          await session.send(MESSAGES.noMoreResults)
-          continue
-        }
-        pages.push(next)
-        index++
+      const target = index + 1
+      const nextStatus = await ensurePage(target)
+      if (nextStatus === 'error') {
+        await session.send(MESSAGES.loadMoreFailed)
+        continue
       }
+      if (nextStatus === 'end') {
+        await session.send(MESSAGES.noMoreResults)
+        continue
+      }
+      index = target
       needRender = true
       continue
     }
@@ -310,11 +339,18 @@ function buildListingNodes(
   hasPrev: boolean,
   hasNext: boolean,
   options: ListingOptions,
+  startIndex = 0,
 ): Element[] {
   const config = plugin.config
   const showTags = options.showTags ?? config.showTags
   const nodes: Element[] = []
-  const header = renderListHeader(page, 1, items.length, options.total ?? items.length, options.label ? `（${options.label}）` : undefined)
+  const header = renderListHeader(
+    page,
+    startIndex + 1,
+    startIndex + items.length,
+    options.total ?? startIndex + items.length,
+    options.label ? `（${options.label}）` : undefined,
+  )
   nodes.push(h('p', {}, header))
 
   items.forEach((item, i) => nodes.push(renderListItem(item, i + 1, { showTags })))

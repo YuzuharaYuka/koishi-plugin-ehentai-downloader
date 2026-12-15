@@ -32,7 +32,8 @@ export async function handleRetry(session: Session, plugin: EhPlugin): Promise<v
     return
   }
   const key = sessionKey(session)
-  const record = plugin.tasks.takeFailed(key)
+  // 先查看不消费：解析画廊或重试启动失败时记录仍然保留，用户可以直接再试。
+  const record = plugin.tasks.peekFailed(key)
   if (!record || !record.indexes.length) {
     await session.send(MESSAGES.noFailedTask)
     return
