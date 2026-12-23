@@ -13,7 +13,8 @@ import { buildPdf } from '../src/services/archive'
 import { handleSearch, runListing } from '../src/handlers/search'
 import { MESSAGES } from '../src/constants'
 import { SiteAuthError } from '../src/services/http'
-import { executeDownload } from '../src/handlers/download'
+import { executeDownload, handleGalleryInfo, handleRandom } from '../src/handlers/download'
+import type { GalleryDetail } from '../src/types'
 
 const gallery = (gid: number): any => ({
   gid,
@@ -41,6 +42,7 @@ function textOf(content: any): string {
 
 function fakeSession(answers: string[]) {
   const sent: any[] = []
+  const executed: string[] = []
   return {
     session: {
       platform: 'test',
@@ -50,9 +52,10 @@ function fakeSession(answers: string[]) {
       messageId: 'm',
       send: async (content: any) => { sent.push(content) },
       prompt: async () => answers.shift(),
-      execute: async () => undefined,
+      execute: async (command: string) => { executed.push(command) },
     } as any,
     sent,
+    executed,
   }
 }
 
@@ -397,4 +400,75 @@ test('EH 部分页成功不会清掉同画廊未被本次范围覆盖的失败�
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('EH eh.info 回复 Y 触发下载，N 或超时不会', async () => {
+  const config = normalizeConfig({ menuStyle: 'text', promptTimeout: 5, showTags: false } as any)
+  const detail = { ...gallery(4376750), pages: 2, site: 'e-hentai' } as any
+  const createFlow = (answers: string[]) => {
+    const { session, sent, executed } = fakeSession(answers)
+    const plugin = {
+      config,
+      ensureReady: () => true,
+      galleries: { resolve: async () => detail },
+      listings: new ListingStore(),
+    } as any
+    return {
+      session, plugin, executed,
+      sentText: () => sent.map(textOf).join('\n'),
+    }
+  }
+
+  const yes = createFlow(['Y'])
+  await handleGalleryInfo(yes.session, yes.plugin, '4376750')
+  assert.deepEqual(yes.executed, ['eh.download 4376750'])
+  assert.ok(yes.sentText().includes('回复 [Y] 下载 · [N] 取消'), '文字详情也要显示可操作的按键提示')
+
+  const no = createFlow(['N'])
+  await handleGalleryInfo(no.session, no.plugin, '4376750')
+  assert.deepEqual(no.executed, [])
+  assert.ok(no.sentText().includes(MESSAGES.downloadCancelled))
+
+  const timedOut = createFlow([])
+  await handleGalleryInfo(timedOut.session, timedOut.plugin, '4376750')
+  assert.deepEqual(timedOut.executed, [])
+  assert.ok(timedOut.sentText().includes(MESSAGES.promptTimeout))
+})
+
+test('EH eh.info 卡片不显示换一个，eh.random 卡片显示并可换一个', async () => {
+  const config = normalizeConfig({ menuStyle: 'card', promptTimeout: 5, showTags: false } as any)
+  const detail = { ...gallery(111), pages: 2, site: 'e-hentai' } as any
+  const randomCalls: Array<{ gid: number, args: any[] }> = []
+  let nextGid = 111
+  const { session, sent, executed } = fakeSession(['Y', 'F', 'Y'])
+  const plugin = {
+    config,
+    ensureReady: () => true,
+    galleries: {
+      resolve: async () => detail,
+      random: async () => ({ ...detail, gid: nextGid++ }),
+    },
+    listings: new ListingStore(),
+    menu: {
+      renderGallery: async (...args: any[]) => {
+        const galleryArg = args[0] as GalleryDetail
+        randomCalls.push({ gid: galleryArg.gid, args })
+        return { buffer: Buffer.from('fake-card'), width: 1, height: 1 }
+      },
+    },
+  } as any
+
+  await handleGalleryInfo(session, plugin, '111')
+  assert.equal(executed.length, 1)
+  assert.equal(randomCalls[0].args[3], false, 'eh.info 的卡片不应提示可以换一个')
+
+  executed.length = 0
+  sent.length = 0
+  randomCalls.length = 0
+  await handleRandom(session, plugin)
+  assert.deepEqual(executed, ['eh.download 112'], 'F 应换一个，随后 Y 下载新画廊')
+  assert.equal(randomCalls.length, 2)
+  assert.equal(randomCalls[0].args[3], true, 'eh.random 的卡片应提供换一个选项')
+  assert.equal(randomCalls[1].args[3], true)
+  assert.equal(sent.filter((content: any) => content?.type === 'img').length, 2)
 })

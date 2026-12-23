@@ -47,6 +47,10 @@ export interface DownloadFlags {
   quality?: string
 }
 
+const YES_INPUT = /^(y|yes|下载|下|好|是)$/i
+const REFRESH_INPUT = /^(f|换|换一个|下一个|next)$/i
+const NO_INPUT = /^(n|no|退出|取消|结束|quit|exit)$/i
+
 function imageMime(extension: string): string {
   switch (extension.toLowerCase()) {
     case 'jpg':
@@ -323,11 +327,37 @@ export async function handleGalleryInfo(session: Session, plugin: EhPlugin, inpu
   await session.send(quote(session) + MESSAGES.resolvingGallery)
   const gallery = await resolveGallery(session, plugin, input)
   if (!gallery) return
-  await sendGalleryCard(session, plugin, gallery)
+
+  const cardSent = await sendGalleryCard(session, plugin, gallery)
+  if (!cardSent) await session.send('回复 [Y] 下载 · [N] 取消')
+  const answer = await promptAnswer(session, plugin.config.promptTimeout * 1000)
+  if (!answer) {
+    await session.send(MESSAGES.promptTimeout)
+    return
+  }
+  const text = answer.trim()
+  if (YES_INPUT.test(text)) {
+    await session.execute(`eh.download ${gallery.gid}`)
+    return
+  }
+  if (NO_INPUT.test(text)) {
+    await session.send(MESSAGES.downloadCancelled)
+    return
+  }
+  await session.send(MESSAGES.promptInvalid)
 }
 
-/** 发送画廊详情：card 样式出图，其他样式退化成文本 */
-async function sendGalleryCard(session: Session, plugin: EhPlugin, gallery: GalleryDetail): Promise<void> {
+/**
+ * 发送画廊详情：card 样式出图，其他样式退化成文本。
+ * 返回是否真的发出了图片卡片，调用方据此决定是否补一条文字按键提示。
+ */
+async function sendGalleryCard(
+  session: Session,
+  plugin: EhPlugin,
+  gallery: GalleryDetail,
+  options: { showRefreshOption?: boolean } = {},
+): Promise<boolean> {
+  const showRefreshOption = options.showRefreshOption ?? false
   if (plugin.config.menuStyle === 'card') {
     let cover: Image | undefined
     if (gallery.thumbUrl) {
@@ -335,7 +365,7 @@ async function sendGalleryCard(session: Session, plugin: EhPlugin, gallery: Gall
       if (jpeg) cover = await decodeImage(jpeg)
     }
     const rendered = await plugin.menu
-      .renderGallery(gallery, cover, plugin.config.showTags)
+      .renderGallery(gallery, cover, plugin.config.showTags, showRefreshOption)
       .catch((error) => {
         logger.warn(`[信息] 卡片渲染失败: ${getErrorMessage(error)}`)
         return undefined
@@ -343,14 +373,15 @@ async function sendGalleryCard(session: Session, plugin: EhPlugin, gallery: Gall
       .finally(() => releaseImage(cover))
     if (rendered) {
       await session.send(h.image(rendered.buffer, 'image/jpeg'))
-      return
+      return true
     }
   }
 
   await sendResult(session, [renderGalleryInfo(gallery, { showTags: plugin.config.showTags })], false)
+  return false
 }
 
-/** 随机抽一个画廊，回 Y 直接下载 */
+/** 随机抽一个画廊，回 Y 直接下载、F 换一个 */
 export async function handleRandom(session: Session, plugin: EhPlugin): Promise<void> {
   if (!plugin.ensureReady()) {
     await session.send(MESSAGES.notInitialized)
@@ -366,18 +397,19 @@ export async function handleRandom(session: Session, plugin: EhPlugin): Promise<
       await session.send(`随机画廊获取失败：${formatNetworkError(error)}。`)
       return
     }
-    await sendGalleryCard(session, plugin, gallery)
+    const cardSent = await sendGalleryCard(session, plugin, gallery, { showRefreshOption: true })
+    if (!cardSent) await session.send('回复 [Y] 下载 · [F] 换一个 · [N] 取消')
     const answer = await promptAnswer(session, plugin.config.promptTimeout * 1000)
     if (!answer) {
       await session.send(MESSAGES.promptTimeout)
       return
     }
     const text = answer.trim()
-    if (/^(y|yes|下载|下|好|是)$/i.test(text)) {
+    if (YES_INPUT.test(text)) {
       await session.execute(`eh.download ${gallery.gid}`)
       return
     }
-    if (/^(f|换|换一个|下一个|next)$/i.test(text)) {
+    if (REFRESH_INPUT.test(text)) {
       await session.send(quote(session) + '正在随机选取画廊…')
       continue
     }

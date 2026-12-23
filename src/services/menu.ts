@@ -166,7 +166,12 @@ export class MenuRenderer {
   }
 
   /** 画廊详情：标题居中，左侧封面，右侧信息表与标签 */
-  async renderGallery(gallery: GalleryDetail, cover: Image | undefined, showTags = true): Promise<RenderedMenu> {
+  async renderGallery(
+    gallery: GalleryDetail,
+    cover: Image | undefined,
+    showTags = true,
+    showRefreshOption = false,
+  ): Promise<RenderedMenu> {
     const innerX = MARGIN + 20
     const innerWidth = MENU_WIDTH - innerX * 2
     const { createCanvas } = requireCanvas()
@@ -263,7 +268,11 @@ export class MenuRenderer {
       this.paintTagGroups(ctx, tagGroups, contentX, infoY - 16, labelWidth)
     }
 
-    this.paintFooter(ctx, ['回复 [Y] 下载 · [F] 换一个 · [N] 退出'])
+    this.paintFooter(ctx, [
+      showRefreshOption
+        ? '回复 [Y] 下载 · [F] 换一个 · [N] 取消'
+        : '回复 [Y] 下载 · [N] 取消',
+    ])
     return this.encode(canvas, height)
   }
 
