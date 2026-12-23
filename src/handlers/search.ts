@@ -19,7 +19,7 @@ import { canvasAvailable } from '../services/canvas'
 import { decodeImage, releaseImage } from '../services/image-codec'
 import type { MenuListItem } from '../services/menu'
 import type { GalleryItem } from '../types'
-import { formatNetworkError, getErrorMessage, logger } from '../utils'
+import { formatNetworkError, getErrorMessage, logger, lookupOwn } from '../utils'
 import {
   mapLimit,
   promptAnswer,
@@ -60,10 +60,11 @@ export interface ListingOptions {
   total?: number
 }
 
-function normalizeLanguage(input: string | undefined): string {
+export function normalizeLanguage(input: string | undefined): string {
   if (!input) return 'all'
   const key = input.trim().toLowerCase()
-  return LANGUAGE_ALIASES[key] ?? 'all'
+  const value = lookupOwn(LANGUAGE_ALIASES, key)
+  return typeof value === 'string' && lookupOwn(LANGUAGE_QUERY, value) !== undefined ? value : 'all'
 }
 
 /** 把 -c 指定的分类转换为 EH 的 f_cats 排除位 */
@@ -73,11 +74,15 @@ export function buildCategoryMask(input: string | undefined): { mask?: number, e
   let selected = 0
   for (const name of names) {
     const key = name.trim().toLowerCase()
-    const normalized = CATEGORY_ALIASES[key] ?? (CATEGORY_BITS[key as keyof typeof CATEGORY_BITS] ? key : undefined)
-    if (!normalized) {
+    const fromAlias = lookupOwn(CATEGORY_ALIASES, key)
+    const normalized = typeof fromAlias === 'string' && lookupOwn(CATEGORY_BITS, fromAlias) !== undefined
+      ? fromAlias
+      : lookupOwn(CATEGORY_BITS, key) !== undefined ? key : undefined
+    const bit = normalized ? lookupOwn(CATEGORY_BITS, normalized) : undefined
+    if (!normalized || typeof bit !== 'number') {
       return { error: `无法识别的分类：${name}。可用分类为 misc、doujinshi、manga、artist-cg、game-cg、image-set、cosplay、asian-porn、non-h、western。` }
     }
-    selected |= CATEGORY_BITS[normalized as keyof typeof CATEGORY_BITS]
+    selected |= bit
   }
   const all = Object.values(CATEGORY_BITS).reduce((sum, bit) => sum | bit, 0)
   const mask = all & ~selected
@@ -91,7 +96,7 @@ async function loadFirstPage(session: Session, plugin: EhPlugin, request: Search
     return undefined
   }
   const language = normalizeLanguage(request.language ?? plugin.config.searchLanguage)
-  const query = [request.query.trim(), LANGUAGE_QUERY[language as keyof typeof LANGUAGE_QUERY] ?? '']
+  const query = [request.query.trim(), lookupOwn(LANGUAGE_QUERY, language) ?? '']
     .filter(Boolean)
     .join(' ')
   if (!query && !category.mask) {
@@ -127,9 +132,10 @@ export async function handleSearch(session: Session, plugin: EhPlugin, request: 
   await runListing(session, plugin, source, { ...display, total: first.total })
 }
 
-function resolveToplistType(input: string | undefined): string | undefined {
+export function resolveToplistType(input: string | undefined): string | undefined {
   if (!input) return 'all-time'
-  return TOPLIST_ALIASES[input.trim().toLowerCase()]
+  const value = lookupOwn(TOPLIST_ALIASES, input.trim().toLowerCase())
+  return typeof value === 'string' && typeof lookupOwn(TOPLIST_TL, value) === 'number' ? value : undefined
 }
 
 export async function handleToplist(session: Session, plugin: EhPlugin, typeInput: string | undefined, page: number): Promise<void> {
@@ -139,7 +145,11 @@ export async function handleToplist(session: Session, plugin: EhPlugin, typeInpu
     await session.send(`无法识别的排行榜类型。可用类型为：${names}。`)
     return
   }
-  const tl = TOPLIST_TL[type as keyof typeof TOPLIST_TL]
+  const tl = lookupOwn(TOPLIST_TL, type)
+  if (typeof tl !== 'number') {
+    await session.send(`无法识别的排行榜类型。可用类型为：${Object.keys(TOPLIST_LABELS).join('、')}。`)
+    return
+  }
   let first: SearchResult
   try {
     first = await plugin.galleries.toplist(tl, Math.max(1, page))
@@ -170,7 +180,7 @@ export async function handleToplist(session: Session, plugin: EhPlugin, typeInpu
       return result
     },
   }
-  await runListing(session, plugin, source, { label: TOPLIST_LABELS[type as keyof typeof TOPLIST_LABELS] })
+  await runListing(session, plugin, source, { label: lookupOwn(TOPLIST_LABELS, type) ?? type })
 }
 
 export async function handlePopular(session: Session, plugin: EhPlugin): Promise<void> {

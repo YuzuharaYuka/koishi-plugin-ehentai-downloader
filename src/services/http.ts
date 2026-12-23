@@ -5,11 +5,12 @@
  * - 图片/原图走流式下载，带闲置超时与体积上限。
  */
 import type { Context } from 'koishi'
+import { randomUUID } from 'crypto'
 import * as fs from 'fs'
 import * as path from 'path'
 import type { Config } from '../config'
 import type { Site } from '../types'
-import { FORUM_HOST, MAX_IMAGE_BYTES, SITES, USER_AGENT } from '../constants'
+import { FORUM_HOST, IMAGE_EXTENSIONS, MAX_IMAGE_BYTES, SITES, USER_AGENT } from '../constants'
 import {
   ensureDir,
   extensionFromContentType,
@@ -21,6 +22,7 @@ import {
   logger,
   removePath,
   sleepAbortable,
+  sniffImageExtension,
 } from '../utils'
 import { TaskCancelledError } from './task'
 
@@ -96,6 +98,79 @@ async function readLimitedImage(raw: Response, allowOctetStream: boolean): Promi
     throw error
   }
   return { buffer: Buffer.concat(chunks, total), contentType }
+}
+
+interface SavedMedia {
+  size: number
+  contentType?: string
+  head: Buffer
+}
+
+/**
+ * 把响应体流式写入临时文件并限制累计体积，避免整图进入内存。
+ * 失败/取消时关闭句柄并清理临时文件。
+ */
+async function writeLimitedMedia(
+  raw: Response,
+  tempPath: string,
+  onProgress?: (received: number, total?: number) => void,
+): Promise<SavedMedia> {
+  const contentType = raw.headers.get('content-type') ?? undefined
+  if (contentType && /^text\/html/i.test(contentType)) {
+    await raw.body?.cancel().catch(() => undefined)
+    throw new SiteAuthError('图片被重定向到登录页，请检查 Cookie 是否有效。')
+  }
+  if (contentType && !/^image\//i.test(contentType)) {
+    await raw.body?.cancel().catch(() => undefined)
+    throw new MediaTypeError(`返回的不是图片 (Content-Type: ${contentType})`)
+  }
+  const contentLength = Number(raw.headers.get('content-length') ?? '') || 0
+  if (contentLength > MAX_IMAGE_BYTES) {
+    await raw.body?.cancel().catch(() => undefined)
+    throw new MediaTypeError('图片体积超过上限')
+  }
+  if (!raw.body) return { size: 0, contentType, head: Buffer.alloc(0) }
+
+  const reader = raw.body.getReader()
+  let handle: fs.promises.FileHandle | undefined
+  let total = 0
+  const headChunks: Buffer[] = []
+  let headLength = 0
+  let succeeded = false
+  try {
+    handle = await fs.promises.open(tempPath, 'wx')
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value?.length) continue
+      const chunk = Buffer.from(value)
+      total += chunk.length
+      if (total > MAX_IMAGE_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new MediaTypeError('图片体积超过上限')
+      }
+      if (headLength < 64) {
+        const take = Math.min(64 - headLength, chunk.length)
+        headChunks.push(Buffer.from(chunk.subarray(0, take)))
+        headLength += take
+      }
+      let offset = 0
+      while (offset < chunk.length) {
+        const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset)
+        if (!bytesWritten) throw new Error('写入临时文件失败')
+        offset += bytesWritten
+      }
+      onProgress?.(total, contentLength > 0 ? contentLength : undefined)
+    }
+    succeeded = true
+    return { size: total, contentType, head: Buffer.concat(headChunks, headLength) }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined)
+    throw error
+  } finally {
+    await handle?.close().catch(() => undefined)
+    if (!succeeded) await removePath(tempPath)
+  }
 }
 
 export interface RequestOptions {
@@ -197,7 +272,8 @@ export class EhHttpClient {
       'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
       accept: accept ?? 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     }
-    const site = this.siteOfUrl(url) ?? this.siteOfUrl(referer ?? '')
+    // Cookie 只能依据目标 URL 自身的 host 发送，禁止用 referer 推导，避免把站点凭据泄露给 H@H 等第三方图片主机
+    const site = this.siteOfUrl(url)
     if (site) {
       const cookie = this.cookieFor(site)
       if (cookie) headers.cookie = cookie
@@ -292,47 +368,54 @@ export class EhHttpClient {
   /**
    * 下载图片到文件。
    *
-   * 用 ctx.http 的自定义 decoder 立即消费响应体并累计体积：既不会把未消费的
-   * body 留给 undici（历史上曾触发暂停解析器断言），也不会在超限时先把整页读进内存。
+   * 响应体通过自定义 decoder 边读边写入 `${destBase}.${uuid}.part`，不在内存里保留整图；
+   * 完成后按魔数与 Content-Type 确定规范扩展名，再重命名为 `${destBase}.${ext}`。
    */
-  async downloadMedia(url: string, destPath: string, options: MediaDownloadOptions = {}): Promise<{ size: number; contentType?: string }> {
+  async downloadMedia(url: string, destBase: string, options: MediaDownloadOptions = {}): Promise<{ path: string; extension: string; size: number; contentType?: string }> {
     const { signal, referer, onProgress } = options
     if (signal?.aborted) throw new TaskCancelledError()
 
     const startedAt = Date.now()
-    let contentType: string | undefined
-    let buffer: Buffer
+    const tempPath = `${destBase}.${randomUUID()}.part`
+    let saved: SavedMedia
     try {
-      const response = await this.ctx.http<LimitedImage>(url, {
+      await ensureDir(path.dirname(destBase))
+      const response = await this.ctx.http<SavedMedia>(url, {
         headers: this.headersFor(url, referer, 'image/avif,image/webp,image/png,image/*,*/*;q=0.8'),
-        responseType: (raw) => readLimitedImage(raw, false),
+        responseType: (raw) => writeLimitedMedia(raw, tempPath, onProgress),
         timeout: options.timeoutMs ?? this.config.downloadTimeout * 1000,
         signal,
         redirect: 'follow',
       })
-      contentType = response.data.contentType
-      buffer = response.data.buffer
+      saved = response.data
     } catch (error) {
-      if (error instanceof MediaTypeError) throw error
-      if (error instanceof SiteAuthError) throw error
+      await removePath(tempPath)
+      if (error instanceof MediaTypeError || error instanceof SiteAuthError) throw error
       if (signal?.aborted || isAbortError(error)) throw this.cancelledOr(error, signal)
       const translated = this.translateError(error)
       logger.debug(`[下载] 媒体下载失败: ${getErrorMessage(translated)}`)
       throw translated
     }
 
-    if (!buffer.length) throw new MediaTypeError('下载到的图片为空')
-
+    if (!saved || !saved.size) {
+      await removePath(tempPath)
+      throw new MediaTypeError('下载到的图片为空')
+    }
+    const extension = sniffImageExtension(saved.head, saved.contentType)
+    if (!extension || !IMAGE_EXTENSIONS.has(extension)) {
+      await removePath(tempPath)
+      throw new MediaTypeError('无法识别的图片格式')
+    }
+    const finalPath = `${destBase}.${extension}`
     try {
-      await ensureDir(path.dirname(destPath))
-      await fs.promises.writeFile(destPath, buffer)
+      await fs.promises.rename(tempPath, finalPath)
     } catch (error) {
-      await removePath(destPath)
+      await removePath(tempPath)
       throw this.translateError(error)
     }
-    logger.debug(`[下载] ${new URL(url).pathname} ${buffer.length}B ${Date.now() - startedAt}ms`)
-    onProgress?.(buffer.length, buffer.length)
-    return { size: buffer.length, contentType }
+    logger.debug(`[下载] ${new URL(url).pathname} ${saved.size}B ${Date.now() - startedAt}ms`)
+    onProgress?.(saved.size, saved.size)
+    return { path: finalPath, extension, size: saved.size, contentType: saved.contentType }
   }
 
   /** 探测站点登录状态 */
@@ -354,7 +437,7 @@ export class EhHttpClient {
     }
   }
 
-  /** 重试封装：页面请求固定间隔重试，登录失效与 509 不重试 */
+  /** 重试封装：页面请求固定间隔重试，登录失效与站点封禁（SiteBannedError）不重试 */
   async withRetry<T>(run: () => Promise<T>, options: { retries: number; delayMs: number; signal?: AbortSignal }): Promise<T> {
     let attempt = 0
     while (true) {
@@ -363,7 +446,7 @@ export class EhHttpClient {
       } catch (error) {
         if (options.signal?.aborted || isAbortError(error)) throw error
         if (error instanceof SiteAuthError) throw error
-        if (error instanceof SiteBannedError && /509/.test(error.message)) throw error
+        if (error instanceof SiteBannedError) throw error
         if (attempt >= options.retries) throw error
         attempt++
         logger.debug(`[重试] 第 ${attempt} 次重试: ${getErrorMessage(error)}`)

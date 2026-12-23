@@ -16,8 +16,8 @@ async function main() {
 
   const config = normalizeConfig({
     site: 'e-hentai',
-    ehentaiMemberId: process.env.CREDS ? '4828133' : '',
-    ehentaiPassHash: process.env.CREDS ? '6887996e40daeae0d9747a5f86875ab' : '',
+    ehentaiMemberId: process.env.CREDS ? (process.env.EH_MEMBER_ID || '') : '',
+    ehentaiPassHash: process.env.CREDS ? (process.env.EH_PASS_HASH || '') : '',
     exhentaiMemberId: '',
     exhentaiPassHash: '',
     exhentaiIgneous: '',

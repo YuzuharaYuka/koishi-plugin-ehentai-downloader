@@ -124,6 +124,12 @@ export function singleLine(text: string | undefined): string {
   return (text ?? '').replace(/\s+/g, ' ').trim()
 }
 
+/** Windows 保留设备名（忽略扩展名与大小写） */
+function isWindowsReservedName(name: string): boolean {
+  const base = name.split('.')[0].replace(/[ .]+$/g, '').trim().toUpperCase()
+  return /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(base)
+}
+
 /** 生成安全的文件名：去掉路径分隔符与 Windows 保留字符，限制长度 */
 export function sanitizeFilename(name: string, fallback = 'gallery'): string {
   const cleaned = singleLine(name)
@@ -131,8 +137,15 @@ export function sanitizeFilename(name: string, fallback = 'gallery'): string {
     .replace(/^\.+/, '')
     .replace(/\.+$/, '')
     .trim()
-  const result = cleaned || fallback
+  let result = cleaned || fallback
+  if (isWindowsReservedName(result)) result = `_${result}`
   return result.length > 120 ? result.slice(0, 120) : result
+}
+
+/** 只读取对象自身的键，避免 constructor / __proto__ 等原型链属性被误当成合法别名 */
+export function lookupOwn<T>(table: Record<string, T>, key: string): T | undefined {
+  if (!Object.prototype.hasOwnProperty.call(table, key)) return undefined
+  return table[key]
 }
 
 /** 解析下载目录：相对路径基于 ctx.baseDir */
@@ -176,6 +189,45 @@ export function isImageBuffer(buffer: Buffer): boolean {
 export function extensionFromContentType(contentType: string | undefined): string | undefined {
   if (!contentType) return undefined
   return IMAGE_EXTENSION_BY_TYPE[contentType.split(';')[0].trim().toLowerCase()]
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+/**
+ * 根据文件头魔数嗅探规范图片扩展名，并用 Content-Type 拒绝 svg/html 等伪装内容。
+ * 只允许白名单内的 jpg/png/gif/webp/bmp/avif。
+ */
+export function sniffImageExtension(head: Buffer, contentType?: string): string | undefined {
+  if (!head?.length) return undefined
+  const type = contentType?.split(';')[0].trim().toLowerCase()
+  if (type === 'text/html' || type === 'application/xhtml+xml' || type === 'image/svg+xml') return undefined
+  // 图片魔数都以二进制字节开头；若正文是标记语言，即便响应头声称 image/* 也不接受
+  const textHead = head.subarray(0, 64).toString('utf8').replace(/^\uFEFF/, '').trimStart().toLowerCase()
+  if (textHead.startsWith('<')) return undefined
+
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'jpg'
+  if (head.length >= 8 && head.subarray(0, 8).equals(PNG_SIGNATURE)) return 'png'
+  if (head.length >= 6) {
+    const sig = head.subarray(0, 6).toString('ascii')
+    if (sig === 'GIF87a' || sig === 'GIF89a') return 'gif'
+  }
+  if (head.length >= 12
+    && head.subarray(0, 4).toString('ascii') === 'RIFF'
+    && head.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp'
+  if (head.length >= 2 && head[0] === 0x42 && head[1] === 0x4d) return 'bmp'
+  if (head.length >= 12 && head.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = head.subarray(8, 12).toString('ascii').toLowerCase()
+    if (brand === 'avif' || brand === 'avis') return 'avif'
+    // AVIF 也可能把 avif/avis 放在 ftyp box 的兼容品牌列表里
+    const boxSize = Math.min(head.length, head.readUInt32BE(0) || 0)
+    for (let offset = 16; offset + 4 <= boxSize; offset += 4) {
+      const compatible = head.subarray(offset, offset + 4).toString('ascii').toLowerCase()
+      if (compatible === 'avif' || compatible === 'avis') return 'avif'
+    }
+  }
+
+  // 只信任文件头魔数：魔数无法识别时即使 Content-Type 声称是图片也不接受
+  return undefined
 }
 
 /** 从 URL 路径推断扩展名 */

@@ -35,12 +35,98 @@ export interface PackageOptions {
 export interface PackageResult {
   pages: number
   size: number
+  /** 因解码失败或格式不受支持被跳过的 page.index */
+  skippedIndexes: number[]
 }
 
 interface PdfReady {
   buffer: Buffer
   width: number
   height: number
+}
+
+const STREAM_CLOSE_TIMEOUT_MS = 2000
+
+function abortError(signal?: AbortSignal): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error('任务已取消')
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal)
+}
+
+/** 让 Promise 与 abort 信号竞速；settle 后清理监听，原 Promise 的 rejection 也要消费 */
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.reject(abortError(signal))
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      promise.catch(() => undefined)
+      reject(abortError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(value)
+      },
+      (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      },
+    )
+  })
+}
+
+/** 销毁输出流并等待 close，最多等待有限时间，避免异常流让清理永远挂起 */
+function destroyOutputStream(output: fs.WriteStream, timeoutMs = STREAM_CLOSE_TIMEOUT_MS): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      output.off('close', finish)
+      resolve()
+    }
+    output.once('close', finish)
+    timer = setTimeout(finish, timeoutMs)
+    try {
+      output.destroy()
+    } catch {
+      finish()
+      return
+    }
+    if (output.closed) finish()
+  })
+}
+
+/** 等待流 settle（包含 rejection），超时后放弃等待，防止 cancel 清理卡死 */
+async function waitForClose(promise: Promise<unknown>, timeoutMs = STREAM_CLOSE_TIMEOUT_MS): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 /** 读取 PNG / JPEG 的尺寸（不解码像素） */
@@ -118,9 +204,22 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
     ownerPassword: options.password,
   })
   const output = fs.createWriteStream(outPath)
+  let docError: Error | undefined
+  let rejectFailure!: (error: Error) => void
+  const failure = new Promise<never>((_, reject) => { rejectFailure = reject })
+  failure.catch(() => undefined)
+  const onDocError = (error: unknown) => {
+    if (docError) return
+    docError = error instanceof Error ? error : new Error(getErrorMessage(error))
+    rejectFailure(docError)
+  }
+  doc.on('error', onDocError)
   const finished = new Promise<void>((resolve, reject) => {
     output.on('finish', () => resolve())
-    output.on('error', reject)
+    output.on('error', (error) => {
+      reject(error)
+      rejectFailure(error instanceof Error ? error : new Error(getErrorMessage(error)))
+    })
   })
   // 流可能在真正 await 前就报错；提前挂 handler，避免未处理拒绝打断进程。
   finished.catch(() => undefined)
@@ -128,15 +227,17 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
 
   // 预读若干页后按顺序写入：解码与编码在等待上一页写入时已经并行完成
   const concurrency = Math.max(1, Math.min(IMAGE_PROCESS_CONCURRENCY, pages.length))
-  const inflight: Promise<{ ok: true; value: PdfReady | undefined } | { ok: false; error: unknown }>[] = []
+  const inflight: Promise<{ ok: true; value: PdfReady | undefined; index: number } | { ok: false; error: unknown; index: number }>[] = []
+  const skippedIndexes: number[] = []
   let cursor = 0
   const fill = () => {
     while (inflight.length < concurrency && cursor < pages.length) {
+      const page = pages[cursor++]
       // 每个预取 Promise 必须立即挂上 rejection handler；否则后面某一页先失败时，
       // 还在等待前页的 Promise 会成为 unhandledRejection，可能直接带走 Node 进程。
-      const promise = preparePdfPage(pages[cursor++], maxEdge, compression).then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
+      const promise = preparePdfPage(page, maxEdge, compression).then(
+        (value) => ({ ok: true as const, value, index: page.index }),
+        (error) => ({ ok: false as const, error, index: page.index }),
       )
       inflight.push(promise)
     }
@@ -147,8 +248,9 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
   let processed = 0
   try {
     while (inflight.length) {
-      if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
-      const result = await inflight.shift()!
+      throwIfAborted(options.signal)
+      if (docError) throw docError
+      const result = await raceWithAbort(inflight.shift()!, options.signal)
       if (!result.ok) throw result.error
       const ready = result.value
       if (ready) {
@@ -158,23 +260,33 @@ export async function buildPdf(pages: PageFile[], outPath: string, options: Pack
         doc.addPage({ size: [width, height], margin: 0 })
         doc.image(ready.buffer, 0, 0, { width, height })
         written++
+      } else {
+        skippedIndexes.push(result.index)
       }
       processed++
       options.onProgress?.(processed, pages.length)
       fill()
     }
     if (!written) throw new Error('没有可写入 PDF 的页面')
+    throwIfAborted(options.signal)
     doc.end()
-    await finished
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
+    // finalize/finished 与 abort 竞速；文档/输出流错误也一起纳入
+    await raceWithAbort(Promise.race([finished, failure]), options.signal)
+    if (docError) throw docError
+    throwIfAborted(options.signal)
   } catch (error) {
-    try { doc.end() } catch {}
+    try {
+      ;(doc as unknown as { destroy?: () => void }).destroy?.()
+    } catch {
+      // 忽略销毁时的二次异常
+    }
+    await destroyOutputStream(output)
     await removePath(outPath)
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
+    if (options.signal?.aborted) throw abortError(options.signal)
     throw new Error(`生成 PDF 失败: ${getErrorMessage(error)}`)
   }
 
-  return { pages: written, size: await fileSize(outPath) }
+  return { pages: written, size: await fileSize(outPath), skippedIndexes }
 }
 
 export async function buildZip(pages: PageFile[], outPath: string, options: PackageOptions = {}): Promise<PackageResult> {
@@ -184,6 +296,7 @@ export async function buildZip(pages: PageFile[], outPath: string, options: Pack
         pipe<T extends NodeJS.WritableStream>(destination: T): T
         file(filepath: string, data?: Record<string, unknown>): void
         finalize(): Promise<void>
+        abort?: () => void
         on(event: 'error' | 'warning', listener: (error: Error) => void): void
         on(event: 'close', listener: () => void): void
       }
@@ -222,21 +335,31 @@ export async function buildZip(pages: PageFile[], outPath: string, options: Pack
   const width = Math.max(3, String(pages.length).length)
   try {
     for (const [position, page] of pages.entries()) {
-      if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
+      throwIfAborted(options.signal)
       zip.file(page.path, { name: `${String(page.index).padStart(width, '0')}.${page.extension}` })
       options.onProgress?.(position + 1, pages.length)
     }
-    await zip.finalize()
-    await finished
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('任务已取消')
+    throwIfAborted(options.signal)
+    const finalized = zip.finalize()
+    // finalize + finished 一起与 abort 竞速，取消后立即进入清理
+    await raceWithAbort(Promise.all([finalized, finished]).then(() => undefined), options.signal)
+    throwIfAborted(options.signal)
   } catch (error) {
-    ;(zip as unknown as { abort?: () => void }).abort?.()
-    output.destroy()
-    await finished.catch(() => undefined)
+    try {
+      zip.abort?.()
+    } catch {
+      // 忽略 abort 时的二次异常
+    }
+    try {
+      output.destroy()
+    } catch {
+      // 忽略 destroy 时的二次异常
+    }
+    await waitForClose(finished)
     await removePath(outPath)
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
+    if (options.signal?.aborted) throw abortError(options.signal)
     throw new Error(`生成 ZIP 失败: ${getErrorMessage(error)}`)
   }
 
-  return { pages: pages.length, size: await fileSize(outPath) }
+  return { pages: pages.length, size: await fileSize(outPath), skippedIndexes: [] }
 }

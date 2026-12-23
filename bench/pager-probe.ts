@@ -13,9 +13,9 @@ import { setLoggerLevel } from '../src/utils'
 async function main() {
   const config = normalizeConfig({
     site: 'auto',
-    exhentaiMemberId: '9263923',
-    exhentaiPassHash: 'a8e60f17af666fac7deb905d648f7402',
-    exhentaiIgneous: 'm5sj0hxccm8ens1vz',
+    exhentaiMemberId: (process.env.EX_MEMBER_ID || ''),
+    exhentaiPassHash: (process.env.EX_PASS_HASH || ''),
+    exhentaiIgneous: (process.env.EX_IGNEOUS || ''),
     downloadPath: path.join(process.cwd(), 'bench', 'out', 'pager'),
     requestInterval: 300,
     debug: true,

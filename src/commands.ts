@@ -15,7 +15,7 @@ import { handleSearch, handleToplist, handlePopular } from './handlers/search'
 import { promptAnswer } from './handlers/common'
 import { handleDownload, handleGalleryInfo, handleRandom } from './handlers/download'
 import { handleCancel, handleRetry } from './handlers/manage'
-import { logger } from './utils'
+import { logger, lookupOwn } from './utils'
 
 type PluginGetter = () => EhPlugin
 
@@ -30,8 +30,8 @@ function isGalleryInput(input: string): boolean {
 function normalizeLanguageOption(input: string | undefined): string | undefined {
   if (!input) return undefined
   const key = input.trim().toLowerCase()
-  if (LANGUAGE_ALIASES[key]) return LANGUAGE_ALIASES[key]
-  return input
+  const value = lookupOwn(LANGUAGE_ALIASES, key)
+  return typeof value === 'string' ? value : input
 }
 
 export function registerCommands(ctx: Context, getPlugin: PluginGetter): void {

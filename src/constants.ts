@@ -6,7 +6,7 @@ import type { ImageQuality, OutputFormat, Site } from './types'
 
 export const PLUGIN_NAME = 'ehentai-downloader'
 export const PACKAGE_NAME = `koishi-plugin-${PLUGIN_NAME}`
-export const PLUGIN_VERSION = '1.1.4'
+export const PLUGIN_VERSION = '1.1.5'
 export const PLUGIN_HOMEPAGE = 'https://www.npmjs.com/package/koishi-plugin-ehentai-downloader'
 
 /** 站点基本信息 */
@@ -97,6 +97,8 @@ export const MAX_GID = 99999999
 export const FORWARD_SUPPORTED_PLATFORMS = ['qq', 'onebot']
 /** 合并转发每批图片数 */
 export const FORWARD_BATCH_SIZE = 20
+/** 合并转发每批图片总字节上限（超过则提前发送当前批） */
+export const FORWARD_BATCH_MAX_BYTES = 32 * 1024 * 1024
 export const FORWARD_BATCH_DELAY_MS = 600
 
 /** 页面选择器，集中放置以便站点改版时统一调整 */
@@ -366,6 +368,26 @@ export const IMAGE_EXTENSION_BY_TYPE: Record<string, string> = {
   'image/webp': 'webp',
   'image/bmp': 'bmp',
   'image/avif': 'avif',
+}
+
+// 别名与映射表去掉原型链，避免 constructor / __proto__ 这类键读到继承属性
+for (const table of [
+  CATEGORY_BITS,
+  CATEGORY_ALIASES,
+  CATEGORY_DISPLAY,
+  NAMESPACE_DISPLAY,
+  LANGUAGE_QUERY,
+  LANGUAGE_ALIASES,
+  TOPLIST_TL,
+  TOPLIST_ALIASES,
+  TOPLIST_LABELS,
+  FORMAT_ALIASES,
+  FORMAT_LABELS,
+  QUALITY_ALIASES,
+  QUALITY_LABELS,
+  IMAGE_EXTENSION_BY_TYPE,
+] as Record<string, unknown>[]) {
+  Object.setPrototypeOf(table, null)
 }
 
 /** PDF 可直接嵌入的图片格式 */

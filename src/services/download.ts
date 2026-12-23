@@ -23,7 +23,7 @@ import {
 } from '../utils'
 import { buildPdf, buildZip, type PageFile } from './archive'
 import type { GalleryService } from './gallery'
-import { EhHttpClient, MediaTypeError, SiteAuthError, SiteBannedError, mediaExtension } from './http'
+import { EhHttpClient, MediaTypeError, SiteAuthError, SiteBannedError } from './http'
 import type { ImageService } from './image'
 import { TaskCancelledError, type DownloadTask } from './task'
 
@@ -45,7 +45,8 @@ export class DownloadManager {
     const slug = truncate(sanitizeFilename(gallery.title, 'gallery'), 60)
     // 每个任务独立目录：不同会话同时下载同一画廊、或旧任务被取消后还没退出时，
     // 都不能共用 pages/ 与输出文件，否则清理时会误删另一个任务的产物。
-    return path.join(this.config.downloadPath, `${gallery.gid}-${slug}-${randomUUID().slice(0, 8)}`)
+    // 专用前缀 .ehentai- 让启动清理能严格识别插件目录，避免误删其他内容
+    return path.join(this.config.downloadPath, `.ehentai-${gallery.gid}-${slug}-${randomUUID().slice(0, 8)}`)
   }
 
   /** 消息里展示的文件名（不含扩展名） */
@@ -104,13 +105,12 @@ export class DownloadManager {
           if (!entry) return
           try {
             // 解析与下载放在同一层重试：失败时先丢掉图片页缓存，重试会重新解析、可能换一台 H@H 主机
-            const { dest, extension } = await retryAsync(
+            const media = await retryAsync(
               async () => {
                 const resolved = await this.images.resolvePage(gallery, entry, signal, task.options.quality)
-                const extension = mediaExtension(undefined, resolved.url)
-                const dest = path.join(imageDir, `${padPageNumber(entry.index, gallery.pages || total)}.${extension}`)
-                await this.http.downloadMedia(resolved.url, dest, { signal, referer: resolved.referer })
-                return { dest, extension }
+                // 临时文件名与最终扩展名由 downloadMedia 按实际内容决定，先只算不含扩展名的 destBase
+                const destBase = path.join(imageDir, padPageNumber(entry.index, gallery.pages || total))
+                return this.http.downloadMedia(resolved.url, destBase, { signal, referer: resolved.referer })
               },
               {
                 retries: this.config.downloadRetries,
@@ -127,7 +127,7 @@ export class DownloadManager {
                 },
               },
             )
-            const size = await fileSize(dest)
+            const { path: dest, extension, size } = media
             if (!size) throw new Error('下载结果为空')
             files.push({ index: entry.index, path: dest, extension, size })
             done++
@@ -173,6 +173,7 @@ export class DownloadManager {
 
       let filePath: string | undefined
       let partialDir: string | undefined
+      const skippedIndexes = new Set<number>()
       if (options.format === 'img') {
         partialDir = imageDir
         keepImageDir = true
@@ -181,13 +182,14 @@ export class DownloadManager {
         const outPath = path.join(task.dir, `${this.outputBaseName(gallery)}.${extension}`)
         logger.info(`[打包] 画廊 ${gallery.gid}: 生成 ${extension.toUpperCase()}（${files.length} 页）`)
         if (options.format === 'pdf') {
-          await buildPdf(files, outPath, {
+          const packaged = await buildPdf(files, outPath, {
             password: options.password,
             signal,
             maxEdge: this.config.imageCompression.maxEdge,
             compression: this.config.imageCompression,
             onProgress: (count, totalPages) => callbacks.onPackageProgress?.(count, totalPages),
           })
+          for (const index of packaged.skippedIndexes) skippedIndexes.add(index)
         } else {
           await buildZip(files, outPath, {
             password: options.password,
@@ -198,6 +200,15 @@ export class DownloadManager {
         filePath = outPath
         await removePath(imageDir)
       }
+      // PDF 解码失败/不支持的页会被跳过：并入 failed（不重复加入），并扣减成功页数
+      for (const index of skippedIndexes) {
+        if (!failed.includes(index)) failed.push(index)
+      }
+      if (skippedIndexes.size) {
+        const skippedList = [...skippedIndexes].sort((a, b) => a - b)
+        logger.warn(`[打包] 画廊 ${gallery.gid}: ${skippedList.length} 页无法写入 PDF，已跳过，页码: ${skippedList.join(', ')}`)
+      }
+      const successCount = files.length - [...skippedIndexes].filter((index) => files.some((file) => file.index === index)).length
 
       const imageFiles: DownloadedPage[] = []
       if (partialDir) {
@@ -209,7 +220,7 @@ export class DownloadManager {
       const elapsedMs = Date.now() - startedAt
       const outputSize = filePath ? await fileSize(filePath) : 0
       logger.info(
-        `[下载] 画廊 ${gallery.gid} 完成: ${files.length}/${total} 页, 失败 ${failed.length} 页, 耗时 ${formatDuration(elapsedMs)}`
+        `[下载] 画廊 ${gallery.gid} 完成: ${successCount}/${total} 页, 失败 ${failed.length} 页, 耗时 ${formatDuration(elapsedMs)}`
           + `${outputSize ? `, 输出 ${formatBytes(outputSize)}` : ''}`,
       )
 
@@ -220,7 +231,7 @@ export class DownloadManager {
         imageFiles,
         failedIndexes: failed.sort((a, b) => a - b),
         total,
-        successCount: files.length,
+        successCount,
         partialDir,
         elapsedMs,
       }

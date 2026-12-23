@@ -33,21 +33,43 @@ export async function decodeImage(buffer: Buffer): Promise<Image | undefined> {
   if (!buffer.length) return undefined
   const { Image } = requireCanvas()
   const image = new Image()
-  image.src = buffer
   try {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('decode timeout')), DECODE_TIMEOUT_MS)
-      image.onload = () => {
-        clearTimeout(timer)
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      const cleanup = () => {
+        if (timer) clearTimeout(timer)
+        timer = undefined
+        image.onload = undefined
+        image.onerror = undefined
+      }
+      const done = () => {
+        if (settled) return
+        settled = true
+        cleanup()
         resolve()
       }
-      image.onerror = () => {
-        clearTimeout(timer)
-        reject(new Error('decode failed'))
+      const fail = (error: unknown) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error instanceof Error ? error : new Error(getErrorMessage(error)))
+      }
+      // 先注册回调再赋值 src，避免同步触发 onload/onerror 时丢失通知
+      image.onload = done
+      image.onerror = () => fail(new Error('decode failed'))
+      timer = setTimeout(() => fail(new Error('decode timeout')), DECODE_TIMEOUT_MS)
+      try {
+        image.src = buffer
+      } catch (error) {
+        fail(error)
       }
     })
-    return image.width && image.height ? image : undefined
+    if (image.width && image.height) return image
+    releaseImage(image)
+    return undefined
   } catch (error) {
+    releaseImage(image)
     logger.debug(`[图片] 解码失败: ${getErrorMessage(error)}`)
     return undefined
   }

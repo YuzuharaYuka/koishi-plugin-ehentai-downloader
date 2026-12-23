@@ -6,7 +6,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { h, type Session } from 'koishi'
 import type { Config } from '../config'
-import { BUFFER_WARN_SIZE, FORWARD_BATCH_DELAY_MS, FORWARD_BATCH_SIZE, MESSAGES, QUALITY_ALIASES } from '../constants'
+import { BUFFER_WARN_SIZE, FORWARD_BATCH_DELAY_MS, FORWARD_BATCH_MAX_BYTES, FORWARD_BATCH_SIZE, MESSAGES, QUALITY_ALIASES } from '../constants'
 import type { EhPlugin } from '../plugin'
 import { GalleryExpungedError, GalleryNotFoundError, GalleryUnsupportedError } from '../services/gallery'
 import { SiteAuthError } from '../services/http'
@@ -19,6 +19,7 @@ import {
   getErrorMessage,
   isAbortError,
   logger,
+  lookupOwn,
   removePath,
 } from '../utils'
 import {
@@ -67,9 +68,10 @@ function imageMime(extension: string): string {
   }
 }
 
-function normalizeQuality(input: string | undefined): ImageQuality | undefined {
+export function normalizeQuality(input: string | undefined): ImageQuality | undefined {
   if (!input) return undefined
-  return QUALITY_ALIASES[input.trim().toLowerCase()] as ImageQuality | undefined
+  const value = lookupOwn(QUALITY_ALIASES, input.trim().toLowerCase())
+  return value === 'original' || value === 'resized' ? value : undefined
 }
 
 function isBusinessMessage(error: unknown): string | undefined {
@@ -251,25 +253,29 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
   } else if (outcome.filePath) {
     const filePath = outcome.filePath
     const filename = path.basename(filePath)
-    const sizeBytes = await fs.stat(filePath).then((stat) => stat.size).catch(() => 0)
-    const size = sizeBytes ? formatBytes(sizeBytes) : undefined
-    await session.send(`${summary}${size ? ` · ${size}` : ''}${formatPasswordLine(outcome.options.password)}`)
-    signal?.throwIfAborted()
-
-    const asBuffer = config.fileSendMethod === 'buffer'
-    if (asBuffer && sizeBytes > BUFFER_WARN_SIZE) {
-      logger.warn(`[发送] ${filename} ${formatBytes(sizeBytes)} 超过 ${formatBytes(BUFFER_WARN_SIZE)}，部分协议端可能因单帧上限断连`)
-    }
-
+    const retainedHint = `${MESSAGES.fileSendFailed} ${filePath}。文件过大时可能是协议端的单帧上限导致，可以调小 imageCompression 的尺寸后重试。`
     try {
+      const sizeBytes = await fs.stat(filePath).then((stat) => stat.size).catch(() => 0)
+      const size = sizeBytes ? formatBytes(sizeBytes) : undefined
+      await session.send(`${summary}${size ? ` · ${size}` : ''}${formatPasswordLine(outcome.options.password)}`)
+      signal?.throwIfAborted()
+
+      const asBuffer = config.fileSendMethod === 'buffer'
+      if (asBuffer && sizeBytes > BUFFER_WARN_SIZE) {
+        logger.warn(`[发送] ${filename} ${formatBytes(sizeBytes)} 超过 ${formatBytes(BUFFER_WARN_SIZE)}，部分协议端可能因单帧上限断连`)
+      }
+
       signal?.throwIfAborted()
       await session.send(asBuffer
         ? h.file(await fs.readFile(filePath), filename.endsWith('.pdf') ? 'application/pdf' : 'application/zip', { title: filename })
         : h.file(pathToFileURL(filePath).href, { title: filename }))
+      signal?.throwIfAborted()
     } catch (error) {
       if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('任务已取消')
+      if (error instanceof Error && (error.name === 'TaskCancelledError' || isAbortError(error))) throw error
       logger.warn(`[发送] ${filename} 失败: ${getErrorMessage(error)}`)
-      await session.send(`${MESSAGES.fileSendFailed} ${filePath}。文件过大时可能是协议端的单帧上限导致，可以调小 imageCompression 的尺寸后重试。`)
+      // 摘要/文件发送失败时保留文件，best-effort 告知用户路径；提示发送失败也不能再冒泡触发删除
+      await session.send(retainedHint).catch(() => undefined)
       return
     }
     await removePath(filePath)
@@ -281,30 +287,65 @@ async function deliverOutcome(session: Session, config: Config, outcome: Downloa
   }
 }
 
-async function sendImages(session: Session, config: Config, files: DownloadedPage[], signal?: AbortSignal): Promise<void> {
+export async function sendImages(session: Session, config: Config, files: DownloadedPage[], signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
   const sorted = [...files].sort((a, b) => a.index - b.index)
   const forward = config.imageSendMode === 'forward'
     || (config.imageSendMode === 'auto' && supportsForward(session) && sorted.length > 1)
 
   if (forward) {
-    for (let offset = 0; offset < sorted.length; offset += FORWARD_BATCH_SIZE) {
+    let nodes: ReturnType<typeof h.image>[] = []
+    let batchBytes = 0
+    let sentAny = false
+    const flush = async (): Promise<boolean> => {
+      if (!nodes.length) return true
       signal?.throwIfAborted()
-      const batch = sorted.slice(offset, offset + FORWARD_BATCH_SIZE)
-      const nodes = await Promise.all(batch.map(async (file) => {
-        const buffer = await fs.readFile(file.path)
-        return h.image(buffer, imageMime(file.extension))
-      }))
-      try {
+      const batch = nodes
+      nodes = []
+      batchBytes = 0
+      if (sentAny) {
+        await delay(FORWARD_BATCH_DELAY_MS)
         signal?.throwIfAborted()
-        await session.send(h('message', { forward: true }, nodes))
+      }
+      sentAny = true
+      try {
+        await session.send(h('message', { forward: true }, batch))
+        return true
       } catch (error) {
         if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('任务已取消')
         logger.warn(`[下载] 合并转发失败: ${getErrorMessage(error)}`)
         await session.send(MESSAGES.imageSendFailed)
-        return
+        return false
+      } finally {
+        // 发送后立即释放对图片 Buffer 的引用，避免整批继续留在内存里
+        batch.length = 0
       }
-      if (offset + FORWARD_BATCH_SIZE < sorted.length) await delay(FORWARD_BATCH_DELAY_MS)
+    }
+
+    for (const file of sorted) {
+      signal?.throwIfAborted()
+      const currentSize = file.size > 0
+        ? file.size
+        : await fs.stat(file.path).then((stat) => stat.size).catch(() => 0)
+      if (nodes.length > 0
+        && (nodes.length >= FORWARD_BATCH_SIZE || batchBytes + currentSize > FORWARD_BATCH_MAX_BYTES)) {
+        if (!(await flush())) return
+      }
+      signal?.throwIfAborted()
+      // 逐张顺序读取，避免每批 20 张同时 readFile 造成内存峰值
+      const buffer = await fs.readFile(file.path)
+      signal?.throwIfAborted()
+      // 实际读到的字节数若与此前估算不符，已有节点时会超限则先发送当前批，当前文件另起一批
+      if (nodes.length > 0 && batchBytes + buffer.length > FORWARD_BATCH_MAX_BYTES) {
+        if (!(await flush())) return
+      }
+      nodes.push(h.image(buffer, imageMime(file.extension)))
+      batchBytes += buffer.length
+    }
+    if (nodes.length) {
+      signal?.throwIfAborted()
+      const ok = await flush()
+      if (!ok) return
     }
     return
   }

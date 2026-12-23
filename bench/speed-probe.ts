@@ -33,11 +33,11 @@ function mb(bytes: number) { return `${(bytes / 1024 / 1024).toFixed(1)}MB` }
 async function main(): Promise<void> {
   const config = normalizeConfig({
     site: 'auto',
-    ehentaiMemberId: '4828133',
-    ehentaiPassHash: '6887996e40daeae0d9747a5f86875ab',
-    exhentaiMemberId: '9263923',
-    exhentaiPassHash: 'a8e60f17af666fac7deb905d648f7402',
-    exhentaiIgneous: 'm5sj0hxccm8ens1vz',
+    ehentaiMemberId: (process.env.EH_MEMBER_ID || ''),
+    ehentaiPassHash: (process.env.EH_PASS_HASH || ''),
+    exhentaiMemberId: (process.env.EX_MEMBER_ID || ''),
+    exhentaiPassHash: (process.env.EX_PASS_HASH || ''),
+    exhentaiIgneous: (process.env.EX_IGNEOUS || ''),
     downloadPath: ROOT,
     downloadConcurrency: CONCURRENCY,
     requestInterval: INTERVAL,

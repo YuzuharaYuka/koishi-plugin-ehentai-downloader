@@ -46,8 +46,8 @@ E-Hentai / ExHentai 画廊搜索与下载，**内容涉及成人向内容，请�
 账号凭据：登录 [E-hentai](https://e-hentai.org/) / [Exhentai](https://exhentai.org/) 后按 F12 → Application(应用) → Cookies → e-hentai.org / exhentai.org，把 \`ipb_member_id\`、\`ipb_pass_hash\` 填到「账号」，只有具备里站资格的账号，才能获取到能够正常进站的 \`igneous\`，该凭据可能变化，失效时需要重新获取并更新
 `
 
-/** 清理超过一天未使用的工作目录，保留缓存目录 */
-async function cleanupWorkDir(downloadPath: string): Promise<void> {
+/** 清理超过一天未使用的插件工作目录，保留缓存目录 */
+export async function cleanupWorkDir(downloadPath: string): Promise<void> {
   let entries: string[]
   try {
     entries = await fs.readdir(downloadPath)
@@ -58,9 +58,9 @@ async function cleanupWorkDir(downloadPath: string): Promise<void> {
   const now = Date.now()
   for (const entry of entries) {
     if (entry === 'cache') continue
-    // 只清理插件自己创建的「gid-标题」工作目录，避免用户把 downloadPath
-    // 指到公共目录时误删其他内容
-    if (!/^\d+-/.test(entry)) continue
+    // 只清理插件自己创建的「.ehentai-gid-slug-uuid8」工作目录，严格匹配格式，
+    // 避免用户把 downloadPath 指到公共目录时误删 123-notes、2024-报告 等无关内容
+    if (!/^\.ehentai-\d+-.+?-[0-9a-fA-F]{8}$/.test(entry)) continue
     const target = path.join(downloadPath, entry)
     try {
       const info = await fs.stat(target)

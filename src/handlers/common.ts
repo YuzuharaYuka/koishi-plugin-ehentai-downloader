@@ -12,7 +12,7 @@ import {
   TAG_DISPLAY_LIMIT,
 } from '../constants'
 import type { GalleryDetail, GalleryItem, OutputFormat } from '../types'
-import { formatBytes, formatCount, formatDuration, singleLine, truncate } from '../utils'
+import { formatBytes, formatCount, formatDuration, lookupOwn, singleLine, truncate } from '../utils'
 
 export interface DisplayOptions {
   showTags: boolean
@@ -48,13 +48,13 @@ export function quote(session: Session): string {
 
 function categoryLabel(category?: string): string {
   if (!category) return '未知分类'
-  return CATEGORY_DISPLAY[category as keyof typeof CATEGORY_DISPLAY] ?? category
+  return lookupOwn(CATEGORY_DISPLAY, category) ?? category
 }
 
 function tagLine(tags: GalleryItem['tags'], limit: number): string | undefined {
   if (!tags.length) return undefined
   const shown = tags.slice(0, limit).map((tag) => {
-    const ns = NAMESPACE_DISPLAY[tag.namespace as keyof typeof NAMESPACE_DISPLAY] ?? tag.namespace
+    const ns = lookupOwn(NAMESPACE_DISPLAY, tag.namespace) ?? tag.namespace
     return `${ns}:${tag.name}`
   })
   const extra = tags.length > limit ? ` 等 ${tags.length} 个` : ''

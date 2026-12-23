@@ -3,7 +3,7 @@ import HTTP from '@koishijs/plugin-http'
 import { Context } from 'koishi'
 import { normalizeConfig, type Config } from '../src/config'
 import { EhHttpClient } from '../src/services/http'
-const config = normalizeConfig({ site:'e-hentai', ehentaiMemberId:'4828133', ehentaiPassHash:'6887996e40daeae0d9747a5f86875ab', requestInterval:1000, downloadTimeout:60, downloadPath:process.cwd() } as Config)
+const config = normalizeConfig({ site:'e-hentai', ehentaiMemberId:(process.env.EH_MEMBER_ID || ''), ehentaiPassHash:(process.env.EH_PASS_HASH || ''), requestInterval:1000, downloadTimeout:60, downloadPath:process.cwd() } as Config)
 async function main(){
   const ctx = new Context(); ctx.plugin(HTTP); await new Promise(r=>setTimeout(r,300))
   const http = new EhHttpClient(ctx, config)
